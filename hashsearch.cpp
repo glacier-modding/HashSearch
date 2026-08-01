@@ -194,6 +194,13 @@ int main(void)
                     results_per_page = reqJson["number_of_results"].get<int>();
                     results_per_page_string = std::to_string(results_per_page);
 
+                    if(results_per_page < 0 ){
+                        results.append("Status: 400\r\n\r\n");
+                        results.append("{\"error\": \"number_of_results cannot be a negative value\"}");
+                        std::cout << results;
+                        continue;
+                    }
+
                     if(results_per_page > 500) {
                         results.append("Status: 400\r\n\r\n");
                         results.append("{\"error\": \"number_of_results exceeds the limit of 500\"}");
@@ -205,6 +212,13 @@ int main(void)
 
                     results_per_page_index = reqJson["page_number"].get<int>();
                     results_per_page_index_string = std::to_string(results_per_page_index);
+
+                    if (results_per_page_index < 0) {
+                        results.append("Status: 400\r\n\r\n");
+                        results.append("{\"error\": \"page_number cannot be a negative value\"}");
+                        std::cout << results;
+                        continue;
+                    }
 
                     request_is_ok = true;
                 } catch (std::exception e) {
