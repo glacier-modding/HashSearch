@@ -1,0 +1,8 @@
+*
+!CMakeLists.txt
+!hashsearch.cpp
+!build_database.py
+!tests/
+!entrypoint.sh
+!LICENSE
+!site.db

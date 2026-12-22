@@ -1,0 +1,9 @@
+build/
+*.db
+*.db-*
+*.7z
+hash_list.txt
+__pycache__/
+hashsearch
+*.exe
+inputs/

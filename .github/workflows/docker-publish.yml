@@ -1,36 +1,59 @@
-name: Publish Docker image to GHCR
-
+name: Build and publish HashSearch
 on:
   push:
     branches: [main]
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
   packages: write
 
+concurrency:
+  group: hashsearch-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  publish:
+  build:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 35
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: glacier-modding/Hitman-Hashes
+          path: inputs/hashes
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: glacier-modding/Hitman-Metadata
+          path: inputs/metadata
+          persist-credentials: false
+      - name: Generate and validate SQLite
+        run: python3 build_database.py --metadata inputs/metadata --hashes inputs/hashes --output site.db
+      - name: Build and smoke test
+        run: |
+          set -eu
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tag="$(git rev-parse --short=12 HEAD)-$(git -C inputs/hashes rev-parse --short=12 HEAD)-$(git -C inputs/metadata rev-parse --short=12 HEAD)"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          docker build -t "$image:$tag" -t "$image:latest" .
+          docker run -d --read-only --name check -p 127.0.0.1:8047:8000 "$image:$tag"
+          trap 'docker logs check; docker rm -f check' EXIT
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 2 http://127.0.0.1:8047/health
+          curl -fsS http://127.0.0.1:8047/api/catalog -o /dev/null
+          curl -fsS 'http://127.0.0.1:8047/api/search?type=TEMP&limit=1' | python3 -c 'import json,sys; assert json.load(sys.stdin)["total"] > 0'
+      - uses: docker/login-action@v3
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build Docker image
+      - name: Publish both tags
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         run: |
-          IMAGE_NAME=ghcr.io/${{ github.repository }}:latest
-          IMAGE_NAME_LC=$(echo $IMAGE_NAME | tr '[:upper:]' '[:lower:]')
-          docker build -t $IMAGE_NAME_LC .
-
-      - name: Push Docker image
-        run: |
-          IMAGE_NAME=ghcr.io/${{ github.repository }}:latest
-          IMAGE_NAME_LC=$(echo $IMAGE_NAME | tr '[:upper:]' '[:lower:]')
-          docker push $IMAGE_NAME_LC
+          docker push "$IMAGE:$TAG"
+          docker push "$IMAGE:latest"
