@@ -1,63 +1,106 @@
 # HashSearch
-Backend powering [https://hitmandb.glaciermodding.org/](https://hitmandb.glaciermodding.org/)
 
-Originally created by [2kpr](https://github.com/2kpr), uploaded on behalf of them.
+C++17, cpp-httplib and read-only SQLite, serving the API for [HitmanDB](https://github.com/glacier-modding/hitmandb.glaciermodding.org).
+Based on glacier-modding/HashSearch 4711a7d22ab295693a6e69362701039d6c5d254c,
+originally written by 2kpr. See LICENSE. Third-party notices are copied to build/licenses/ and /app/licenses/ in Docker.
 
-## Building
+## Build the database
 
-### Linux
-`g++ hashsearch.cpp -lfcgi++ -lfcgi -O2 -o hashsearch`
+Clone glacier-modding/Hitman-Hashes and glacier-modding/Hitman-Metadata
+alongside HashSearch. Run from the HashSearch root with Python 3.9+.
 
-## Running
+    python build_database.py --metadata ../Hitman-Metadata --hashes ../Hitman-Hashes --output site.db
 
-### Linux
-`spawn-fcgi -p 8000 -n hashsearch`
+Resource membership comes from resources/*.json. Paths and dynamic flags
+are joined by type and hash from paths/*.json. A missing path stays unknown.
+New archive members require an update to Hitman-Metadata. Builds can link
+to multiple releases. Release target IDs index the elusive_targets array.
+The generator checks archive totals and SQLite integrity before replacing
+the output. Stop a running local instance before replacing its database.
+Keep the generated database out of Git.
 
-#### Systemd service
-```conf
-[Unit]
-Description=hashsearch
-[Service]
-Type=simple
-ExecStart=spawn-fcgi -p 8000 -n /usr/bin/hashsearch
-Restart=on-failure
-RestartSec=3s
-[Install]
-WantedBy=multi-user.target
-```
+## Build from source
 
-#### Nginx FastCGI
-```nginx
-server {
-        location /search {
-                fastcgi_pass 127.0.0.1:8000;
+CMake 3.20+, a C/C++ compiler, Python 3.9+ for generation and tests.
+The first configure needs network access. CMake FetchContent downloads
+cpp-httplib 0.72.0, SQLite 3.55.0 (extension loading disabled) and
+nlohmann/json 3.9.1, verifies SHA-256 checksums and caches sources under
+build/_deps/. The runtime container needs no dependency downloads.
 
-                fastcgi_param   GATEWAY_INTERFACE       CGI/1.1;
-                fastcgi_param   SERVER_SOFTWARE         nginx;
-                fastcgi_param   QUERY_STRING            $query_string;
-                fastcgi_param   REQUEST_METHOD          $request_method;
-                fastcgi_param   CONTENT_TYPE            $content_type;
-                fastcgi_param   CONTENT_LENGTH          $content_length;
-                fastcgi_param   SCRIPT_FILENAME         $document_root$fastcgi_script_name;
-                fastcgi_param   SCRIPT_NAME             $fastcgi_script_name;
-                fastcgi_param   REQUEST_URI             $request_uri;
-                fastcgi_param   DOCUMENT_URI            $document_uri;
-                fastcgi_param   DOCUMENT_ROOT           $document_root;
-                fastcgi_param   SERVER_PROTOCOL         $server_protocol;
-                fastcgi_param   REMOTE_ADDR             $remote_addr;
-                fastcgi_param   REMOTE_PORT             $remote_port;
-                fastcgi_param   SERVER_ADDR             $server_addr;
-                fastcgi_param   SERVER_PORT             $server_port;
-                fastcgi_param   SERVER_NAME             $server_name;
+    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+    cmake --build build --config Release --parallel 2
+    ctest --test-dir build -C Release --output-on-failure
+    ./build/hashsearch site.db 127.0.0.1 8047
 
-        if ($request_method = OPTIONS) {
-                return 204;
-        }
+On Visual Studio generators the executable is build/Release/hashsearch.exe.
+The service expects site schema 2. A legacy text list or the previous
+compatibility database does not contain the required archive relationships.
 
-        add_header Access-Control-Allow-Origin *;
-        add_header Access-Control-Max-Age 3600;
-        add_header Access-Control-Expose-Headers Content-Length;
-        add_header Access-Control-Allow-Headers "Range, Content-Type";
-        }
-}
-```
+## HTTP API
+
+GET /health returns a status and the indexed row count. GET /api/catalog
+returns the small metadata needed for navigation and controls. Individual
+sections are available at /api/versions, /api/linked, /api/releases, /api/builds, /api/chunks,
+/api/locations, /api/packages, /api/targets and /api/stats. Versions are
+executable groups. The linked array maps each build index to its applicable
+release records. /api/resources/ASEB/00004DB5952C2F4B returns one resource.
+DEL is reserved for untyped patch deletions.
+
+    GET /api/search?game=h3&version=3.300.0&location=Dartmoor&type=TEMP&known=no
+    GET /api/compare?a=39&b=11&mode=add
+    GET /api/export?game=h2&location=Miami&type=TEMP
+
+Search and compare return total, offset, limit and results. Page size defaults
+to 50 and caps at 250. The offset is zero-based. The export endpoint streams
+all matching records, ignoring pagination. Use the same query including
+a, b and mode to export comparisons. The previous POST /search is retired.
+
+- q matches hash.type or path with ASCII case-insensitive literal substrings.
+  A 16-digit hex query is an exact hash lookup. Broad text searches can scan
+  the full index. The browser waits 300 ms after typing and cancels stale queries.
+- type, game, version, location, release, store, archive and location_key support
+  repeated values. Values within a filter are alternatives. Different filters
+  must match together. Use release=h1%201.1.2%20(hotfix%202) to scope a version
+  to its game. Use build or package for an individual zero-based record ID.
+- known=yes|no, dynamic=yes|no, exclusive=one|multi, kind=base|patch|dlc|language,
+  status=present|DEL. A missing dynamic flag means unmarked. The UI disables
+  distribution filtering if no source entry is marked.
+- et matches a normalized codename in known paths, not confirmed ownership.
+  Locations identify archives, including shared content. This is historical
+  membership, not a reconstruction of patch precedence or live ET availability.
+- a and b identify packages. mode=add, lost, same or del selects only B,
+  only A, both or explicit hash deletions in B, respectively.
+- tests/api.py builds a fixture and exercises HTTP on localhost.
+
+## Docker and GHCR
+
+Generate site.db first for local builds.
+
+    docker build -t hashsearch .
+    docker run --rm --read-only -p 127.0.0.1:8047:8000 hashsearch
+
+Check http://127.0.0.1:8047/health. The root returns 404. The container includes
+/data/site.db. Remove any old database bind mount when switching to this
+image. HASHSEARCH_DB, HOST and PORT override the default settings.
+
+The workflow checks out the two public data repositories, generates SQLite,
+builds the image and checks the running service. Pull requests only test.
+Main publishes ghcr.io/glacier-modding/hashsearch:latest and a tag derived
+from all three Git revisions. Each build reads the latest default branches of both data repositories.
+After a data update, run the HashSearch workflow manually on main to refresh the image.
+Publishing does not restart an existing deployment. Pull the new image and
+recreate the container on the host. The previous POST /search is retired.
+
+Deploy the frontend separately. On the website host, replace the old
+FastCGI search route with an HTTP reverse proxy. Preserve the /api/ prefix.
+For Nginx on the same host with the port mapping above:
+
+    location /api/ {
+        proxy_pass http://127.0.0.1:8047;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+
+Keep the website root on the static host. The backend only serves
+/api/* and /health. Coordinate the frontend and API rollout.

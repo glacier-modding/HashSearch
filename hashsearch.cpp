@@ -1,282 +1,628 @@
-#define _GLIBCXX_USE_CXX11_ABI 0
+#include <httplib.h>
+#include <sqlite3.h>
+#include <nlohmann/json.hpp>
 
-#include <stdlib.h>
-#include <iostream>
-#include <string>
-#include "fcgio.h"
-#include <fstream>
-#include <iostream>
+#include <charconv>
+#include <algorithm>
 #include <vector>
-#include <map>
-#include <stdint.h>
-#include "json.hpp"
-
-std::string hash_list_file_path = "hash_list.txt";
-
-std::string hash_list_string;
-int hash_list_version;
-std::vector<std::string> hash_list_lines;
+#include <iostream>
+#include <initializer_list>
+#include <memory>
+#include <stdexcept>
+#include <string>
 
 using json = nlohmann::json;
+using namespace std;
 
-// Maximum bytes
-const unsigned long STDIN_MAX = 1000000;
+namespace {
+string lower_ascii(string s) {
+    for (char &c : s) {
+        if (c >= 'A' && c <= 'Z') {
+            c += 'a' - 'A';
+        }
+    }
+    return s;
+}
 
-/**
- * Note this is not thread safe due to the static allocation of the
- * content_buffer.
- */
-std::string get_request_content(const FCGX_Request & request) {
-    char * content_length_str = FCGX_GetParam("CONTENT_LENGTH", request.envp);
-    unsigned long content_length = STDIN_MAX;
+string upper_ascii(string s) {
+    for (char &c : s) {
+        if (c >= 'a' && c <= 'z') {
+            c -= 'a' - 'A';
+        }
+    }
+    return s;
+}
 
-    if (content_length_str) {
-        content_length = strtol(content_length_str, &content_length_str, 10);
-        if (*content_length_str) {
-            std::cerr << "Can't Parse 'CONTENT_LENGTH='"
-                 << FCGX_GetParam("CONTENT_LENGTH", request.envp)
-                 << "'. Consuming stdin up to " << STDIN_MAX << std::endl;
+struct Database {
+    unique_ptr<sqlite3, decltype(&sqlite3_close)> handle{nullptr, sqlite3_close};
+
+    Database(const string &file, bool writable = false) {
+        sqlite3 *db = nullptr;
+        int flags = writable ? SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE : SQLITE_OPEN_READONLY;
+        int rc = sqlite3_open_v2(file.c_str(), &db, flags, nullptr);
+        handle.reset(db);
+        if (rc != SQLITE_OK) {
+            throw runtime_error(sqlite3_errmsg(db));
+        }
+        sqlite3_busy_timeout(db, 3000);
+    }
+
+    void exec(const char *sql) {
+        if (sqlite3_exec(handle.get(), sql, nullptr, nullptr, nullptr) != SQLITE_OK) {
+            throw runtime_error(sqlite3_errmsg(handle.get()));
+        }
+    }
+};
+
+class Statement {
+    sqlite3 *db;
+    sqlite3_stmt *stmt = nullptr;
+
+    void check(int code) {
+        if (code != SQLITE_OK) {
+            throw runtime_error(sqlite3_errmsg(db));
+        }
+    }
+
+public:
+    Statement(Database &database, const char *sql) : db(database.handle.get()) {
+        check(sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr));
+    }
+
+    Statement(const Statement &) = delete;
+
+    ~Statement() { sqlite3_finalize(stmt); }
+
+    void bind(int i, const string &s) {
+        check(sqlite3_bind_text(stmt, i, s.data(), static_cast<int>(s.size()), SQLITE_TRANSIENT));
+    }
+
+    void bind(int i, sqlite3_int64 n) { check(sqlite3_bind_int64(stmt, i, n)); }
+
+    bool next() {
+        int code = sqlite3_step(stmt);
+        if (code == SQLITE_ROW) {
+            return true;
+        }
+        if (code != SQLITE_DONE) {
+            throw runtime_error(sqlite3_errmsg(db));
+        }
+        return false;
+    }
+
+    string text(int i) {
+        auto p = sqlite3_column_text(stmt, i);
+        if (!p) {
+            throw runtime_error("Missing database value");
+        }
+        return string(reinterpret_cast<const char *>(p), sqlite3_column_bytes(stmt, i));
+    }
+
+    int integer(int i) { return sqlite3_column_int(stmt, i); }
+
+    void reset() { check(sqlite3_reset(stmt)); }
+};
+
+struct BadRequest : runtime_error {
+    using runtime_error::runtime_error;
+};
+
+using Request = httplib::Request;
+using Response = httplib::Response;
+
+void reply(Response &response, const json &body, int code = 200) {
+    response.status = code;
+    response.set_content(body.dump(), "application/json");
+}
+
+int number(const Request &request, const string &key, int fallback, int maxValue) {
+    if (!request.has_param(key)) {
+        return fallback;
+    }
+    auto s = request.get_param_value(key);
+    int result = 0;
+    auto end = s.data() + s.size();
+    auto parsed = from_chars(s.data(), end, result);
+    if (parsed.ec != errc{} || parsed.ptr != end || result < 0 || result > maxValue) {
+        throw BadRequest("Invalid " + key);
+    }
+    return result;
+}
+
+string choice(const Request &request, const string &key, initializer_list<string> allowed) {
+    string v = request.get_param_value(key);
+    if (!v.empty() && find(allowed.begin(), allowed.end(), v) == allowed.end()) {
+        throw BadRequest("Invalid " + key);
+    }
+    return v;
+}
+
+struct Index {
+    json catalog;
+    vector<vector<int>> members;
+    vector<bool> shared;
+    int packages;
+    int total = 0;
+
+    explicit Index(Database &db) {
+        Statement version(db, "PRAGMA user_version");
+        if (!version.next() || version.integer(0) != 2) {
+            throw runtime_error("Expected HitmanDB site schema 2");
         }
 
-        if (content_length > STDIN_MAX) {
-            content_length = STDIN_MAX;
+        Statement info(db, "SELECT name,value FROM catalog");
+        while (info.next()) {
+            catalog[info.text(0)] = json::parse(info.text(1));
         }
+
+        Statement flags(db, "SELECT count(*) FROM resources WHERE dynamic=1");
+        flags.next();
+        catalog["dynamicCount"] = flags.integer(0);
+        packages = static_cast<int>(catalog.at("packages").size());
+        for (auto &stat : catalog.at("stats")) {
+            total += stat.at(0).get<int>();
+        }
+
+        Statement sets(db, "SELECT id,members,shared FROM package_sets ORDER BY id");
+        while (sets.next()) {
+            if (sets.integer(0) != static_cast<int>(members.size())) {
+                throw runtime_error("Broken set index");
+            }
+            members.push_back(json::parse(sets.text(1)).get<vector<int>>());
+            shared.push_back(sets.integer(2) != 0);
+        }
+        if (members.empty() || !packages) {
+            throw runtime_error("Empty metadata");
+        }
+    }
+};
+
+struct Where {
+    string sql = " WHERE 1";
+    vector<string> args;
+
+    bool empty() const { return sql == " WHERE 1"; }
+
+    void match(const string &condition, const string &value) {
+        sql += " AND " + condition;
+        args.push_back(value);
+    }
+
+    void values(const Request &request, const string &key, const string &column) {
+        auto range = request.params.equal_range(key);
+        string marks;
+        for (auto it = range.first; it != range.second; ++it) {
+            if (it->second.empty()) {
+                continue;
+            }
+            if (!marks.empty()) {
+                marks += ",";
+            }
+            marks += "?";
+            args.push_back(it->second);
+        }
+        if (!marks.empty()) {
+            sql += " AND " + column + " IN (" + marks + ")";
+        }
+    }
+
+    void apply(Statement &statement) const {
+        int i = 1;
+        for (auto &s : args) {
+            statement.bind(i++, s);
+        }
+    }
+};
+
+string compact(string s) {
+    s = lower_ascii(s);
+    s.erase(remove_if(
+                s.begin(), s.end(),
+                [](unsigned char c) { return !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9'); }),
+            s.end());
+    return s;
+}
+
+struct Query {
+    const Index &index;
+    vector<unsigned char> mask;
+    Where rows;
+    bool unfiltered;
+    bool textSearch = false;
+    Database db; // destroyed before the membership mask used by SQLite
+
+    Query(const Index &index, const string &file, const Request &request) : index(index), db(file) {
+        if (request.params.size() > 300) {
+            throw BadRequest("Too many filters");
+        }
+
+        const auto scopes = scope_filters(request);
+        string exclusive = choice(request, "exclusive", {"one", "multi"});
+        string mode = choice(request, "mode", {"add", "lost", "same", "del"});
+
+        filter_packages(request, scopes, exclusive, mode);
+        filter_resources(request, mode);
+        filter_target(request);
+        filter_search(request);
+        unfiltered = rows.sql == " WHERE 1 AND type<>'DEL'";
+    }
+
+private:
+    static Where scope_filters(const Request &request) {
+        Where scopes;
+        for (string key : {"game", "store", "version", "location", "archive", "location_key"}) {
+            scopes.values(request, key, key);
+        }
+        scopes.values(request, "release", "(game||' '||version)");
+        for (string key : {"build", "package"}) {
+            if (request.has_param(key)) {
+                scopes.match(key + "=?", to_string(number(request, key, 0, 10000000)));
+            }
+        }
+
+        string kind = choice(request, "kind", {"base", "patch", "dlc", "language"});
+        if (kind == "base") {
+            scopes.sql += " AND (archive GLOB 'chunk[0-9]*.rpkg' "
+                          "OR archive GLOB '*.pc_package') "
+                          "AND archive NOT LIKE '%lang%' AND archive NOT LIKE '%patch%'";
+        }
+        if (kind == "patch") {
+            scopes.sql += " AND archive LIKE '%patch%'";
+        }
+        if (kind == "dlc") {
+            scopes.sql += " AND archive LIKE 'dlc%'";
+        }
+        if (kind == "language") {
+            scopes.sql += " AND archive LIKE '%lang%'";
+        }
+
+        return scopes;
+    }
+
+    vector<bool> selected_packages(const Where &scopes) {
+        vector<bool> selected(index.packages, true);
+        if (scopes.empty()) {
+            return selected;
+        }
+
+        fill(selected.begin(), selected.end(), false);
+        string sql = "SELECT DISTINCT package FROM scope" + scopes.sql;
+        Statement statement(db, sql.c_str());
+        scopes.apply(statement);
+        while (statement.next()) {
+            selected.at(statement.integer(0)) = true;
+        }
+
+        return selected;
+    }
+
+    static bool matches_comparison(const string &mode, bool inA, bool inB) {
+        if (mode.empty()) {
+            return true;
+        }
+        if (mode == "add") {
+            return inB && !inA;
+        }
+        if (mode == "lost") {
+            return inA && !inB;
+        }
+        if (mode == "same") {
+            return inA && inB;
+        }
+        return mode == "del" && inB;
+    }
+
+    void filter_packages(const Request &request, const Where &scopes, const string &exclusive,
+                         const string &mode) {
+        const int packageA = number(request, "a", -1, index.packages - 1);
+        const int packageB = number(request, "b", -1, index.packages - 1);
+        if (!mode.empty() && (packageA < 0 || packageB < 0)) {
+            throw BadRequest("Comparison needs packages a and b");
+        }
+        if (scopes.empty() && exclusive.empty() && mode.empty()) {
+            return;
+        }
+
+        const auto selected = selected_packages(scopes);
+        mask.resize(index.members.size());
+        for (size_t setId = 0; setId < mask.size(); ++setId) {
+            if (!exclusive.empty() && index.shared[setId] != (exclusive == "multi")) {
+                continue;
+            }
+            bool hasSelectedPackage = false, inA = false, inB = false;
+            for (int packageId : index.members[setId]) {
+                hasSelectedPackage |= selected.at(packageId);
+                inA |= packageId == packageA;
+                inB |= packageId == packageB;
+            }
+
+            mask[setId] = hasSelectedPackage && matches_comparison(mode, inA, inB);
+        }
+
+        apply_package_mask();
+    }
+
+    void apply_package_mask() {
+        if (count_if(mask.begin(), mask.end(), [](int v) { return v != 0; }) <= 256) {
+            // Small comparisons can seek the set index directly.
+            string ids = "-1";
+            for (size_t i = 0; i < mask.size(); ++i) {
+                if (mask[i]) {
+                    ids += "," + to_string(i);
+                }
+            }
+            rows.sql += " AND sid IN (" + ids + ")";
+
+            return;
+        }
+
+        // Share a compact membership predicate between count, page and export.
+        int rc = sqlite3_create_function(
+            db.handle.get(), "accepted", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, this,
+            [](sqlite3_context *ctx, int, sqlite3_value **v) {
+                auto &bits = static_cast<Query *>(sqlite3_user_data(ctx))->mask;
+                auto id = static_cast<size_t>(sqlite3_value_int(v[0]));
+                sqlite3_result_int(ctx, id < bits.size() && bits[id]);
+            },
+            nullptr, nullptr);
+        if (rc != SQLITE_OK) {
+            throw runtime_error("Cannot create set predicate");
+        }
+        rows.sql += " AND accepted(sid)";
+    }
+
+    void filter_resources(const Request &request, const string &mode) {
+        bool deleted = choice(request, "status", {"DEL", "present"}) == "DEL" || mode == "del";
+        rows.sql += deleted ? " AND type='DEL'" : " AND type<>'DEL'";
+        if (!deleted) {
+            rows.values(request, "type", "type");
+        }
+
+        auto known = choice(request, "known", {"yes", "no"});
+        if (known == "yes") {
+            rows.sql += " AND path<>''";
+        }
+        if (known == "no") {
+            rows.sql += " AND path=''";
+        }
+
+        auto dynamic = choice(request, "dynamic", {"yes", "no"});
+        if (!dynamic.empty()) {
+            rows.sql += dynamic == "yes" ? " AND dynamic=1" : " AND dynamic=0";
+        }
+    }
+
+    void filter_target(const Request &request) {
+        auto target = compact(request.get_param_value("et"));
+        if (!target.empty()) {
+            textSearch = true;
+            sqlite3_create_function(
+                db.handle.get(), "normalized", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, nullptr,
+                [](sqlite3_context *ctx, int, sqlite3_value **v) {
+                    auto p = sqlite3_value_text(v[0]);
+                    if (!p) {
+                        sqlite3_result_null(ctx);
+                        return;
+                    }
+                    try {
+                        auto text = compact(reinterpret_cast<const char *>(p));
+                        sqlite3_result_text(ctx, text.c_str(), -1, SQLITE_TRANSIENT);
+                    } catch (...) {
+                        sqlite3_result_error_nomem(ctx);
+                    }
+                },
+                nullptr, nullptr);
+            rows.match("instr(normalized(path),?)>0", target);
+        }
+    }
+
+    void filter_search(const Request &request) {
+        auto searchText = lower_ascii(request.get_param_value("q"));
+        if (searchText.size() > 2048) {
+            throw BadRequest("Query too long");
+        }
+        if (searchText.size() == 16 &&
+            searchText.find_first_not_of("0123456789abcdef") == string::npos) {
+            rows.match("hash=?", upper_ascii(searchText));
+        } else if (!searchText.empty()) {
+            textSearch = true;
+            string pattern = "%";
+            for (char c : searchText) {
+                if (c == '%' || c == '_' || c == '!') {
+                    pattern += '!';
+                }
+                pattern += c;
+            }
+            rows.match("(path LIKE ? ESCAPE '!' OR (hash||'.'||type) LIKE ? ESCAPE '!')",
+                       pattern + "%");
+            rows.args.push_back(pattern + "%");
+        }
+    }
+
+public:
+    int count() {
+        if (unfiltered) {
+            return index.total - index.catalog.at("stats").at("DEL").at(0).get<int>();
+        }
+        string sql = "SELECT count(*) FROM resources" + rows.sql;
+        Statement statement(db, sql.c_str());
+        rows.apply(statement);
+        statement.next();
+        return statement.integer(0);
+    }
+
+    unique_ptr<Statement> select(int limit = -1, int offset = 0) {
+        string sql =
+            "SELECT hash,type,path,sid,dynamic FROM resources" + rows.sql + " ORDER BY type,hash";
+        if (limit >= 0) {
+            sql += " LIMIT " + to_string(limit) + " OFFSET " + to_string(offset);
+        }
+        auto statement = make_unique<Statement>(db, sql.c_str());
+        rows.apply(*statement);
+        return statement;
+    }
+};
+
+json resource(const Index &index, Statement &statement) {
+    int sid = statement.integer(3);
+    return {{"hash", statement.text(0)},
+            {"type", statement.text(1)},
+            {"path", statement.text(2)},
+            {"packageSetId", sid},
+            {"resourcePackages", index.members.at(sid)},
+            {"markedDynamic", statement.integer(4) != 0}};
+}
+
+void csv_export(Response &response, shared_ptr<Query> query) {
+    response.set_header("Content-Disposition", "attachment; filename=hitmandb.csv");
+    auto rows = shared_ptr<Statement>(query->select());
+    response.set_chunked_content_provider(
+        "text/csv; charset=utf-8", [query, rows](size_t offset, httplib::DataSink &sink) {
+            try {
+                string chunk = offset ? "" : "hash,type,path,packageSetId\r\n";
+                bool more = false;
+                while ((more = rows->next())) {
+                    chunk += rows->text(0) + "," + rows->text(1) + ",\"";
+                    for (char c : rows->text(2)) {
+                        if (c == '"') {
+                            chunk += '"';
+                        }
+                        chunk += c;
+                    }
+                    chunk += "\"," + rows->text(3) + "\r\n";
+                    if (chunk.size() >= 65536) {
+                        break;
+                    }
+                }
+                if (!chunk.empty() && !sink.write(chunk.data(), chunk.size())) {
+                    return false;
+                }
+                if (!more) {
+                    sink.done();
+                }
+                return true;
+            } catch (...) {
+                return false;
+            }
+        });
+}
+
+void handle_resource(const string &file, const Index &index, const Request &request,
+                     Response &response) {
+    Database conn(file);
+    Statement statement(conn,
+                        "SELECT hash,type,path,sid,dynamic FROM resources WHERE type=? AND hash=?");
+    statement.bind(1, upper_ascii(request.matches[1].str()));
+    statement.bind(2, upper_ascii(request.matches[2].str()));
+    if (statement.next()) {
+        reply(response, resource(index, statement));
     } else {
-        // Do not read from stdin if CONTENT_LENGTH is missing
-        content_length = 0;
+        reply(response, {{"error", "Resource not found"}}, 404);
     }
-
-    std::vector<char> content_buffer(content_length, 0);
-    std::cin.read(reinterpret_cast<char*>(&content_buffer.data()[0]), content_length);
-    content_length = std::cin.gcount();
-
-    // Chew up any remaining stdin - this shouldn't be necessary
-    // but is because mod_fastcgi doesn't handle it correctly.
-
-    // ignore() doesn't set the eof bit in some versions of glibc++
-    // so use gcount() instead of eof()...
-    do std::cin.ignore(1024); while (std::cin.gcount() == 1024);
-
-    std::string content(reinterpret_cast<char*>(&content_buffer.data()[0]), content_length);
-    return content;
 }
 
-std::string to_lower_case(std::string s)
-{
-    for (uint64_t i = 0; i < s.length(); i++)
-    {
-        s[i] = std::tolower(s[i]);
+void handle_query(const string &file, const Index &index, const Request &request,
+                  Response &response) {
+    auto route = request.matches[1].str();
+    if (route == "compare" && request.get_param_value("mode").empty()) {
+        throw BadRequest("Specify comparison mode");
+    }
+    auto query = make_shared<Query>(index, file, request);
+    if (route == "export") {
+        csv_export(response, query);
+        return;
     }
 
-    return s;
-}
+    int limit = number(request, "limit", 50, 250),
+        offset = number(request, "offset", 0, 2147483647);
+    sqlite3_progress_handler(
+        query->db.handle.get(), 50000,
+        [](void *context) -> int {
+            return static_cast<const Request *>(context)->is_connection_closed() ? 1 : 0;
+        },
+        const_cast<Request *>(&request));
 
-std::string to_upper_case(std::string s)
-{
-    for (uint64_t i = 0; i < s.length(); i++)
-    {
-        s[i] = std::toupper(s[i]);
-    }
-
-    return s;
-}
-
-int main(void)
-{
-    std::ifstream hash_list_file = std::ifstream(hash_list_file_path, std::ifstream::binary);
-
-    hash_list_file.seekg(0, hash_list_file.end);
-
-    uint64_t hash_list_file_size = (uint64_t)hash_list_file.tellg();
-
-    hash_list_file.seekg(0, hash_list_file.beg);
-
-    std::vector<char> hash_list_data(hash_list_file_size, 0);
-
-    hash_list_file.read(hash_list_data.data(), hash_list_file_size);
-
-    bool done = false;
-    uint64_t position = 0;
-    uint64_t last_position = 0;
-    uint64_t line_count = 0;
-
-    while (!done)
-    {
-        if (hash_list_data.data()[position] == 0x0A)
-        {
-            line_count++;
-
-            hash_list_data.data()[position] = 0x0;
-
-            if (line_count == 3)
-            {
-                std::string temp_hash_string = std::string(reinterpret_cast<char*>(&hash_list_data.data()[last_position]));
-
-                size_t pos = temp_hash_string.find_first_of('=');
-
-                std::string hash_list_version_string = temp_hash_string.substr((pos + 1));
-
-                hash_list_version = std::stoi(hash_list_version_string);
+    int count = query->textSearch ? 0 : query->count();
+    auto data = json::array();
+    if (query->textSearch) {
+        // Count and collect a page in one pass for unindexed substring searches.
+        auto statement = query->select();
+        while (statement->next()) {
+            if (count >= offset && data.size() < static_cast<size_t>(limit)) {
+                data.push_back(resource(index, *statement));
             }
-            else if (line_count > 3)
-            {
-                std::string temp_hash_string = std::string(reinterpret_cast<char*>(&hash_list_data.data()[last_position]));
-
-                temp_hash_string = to_lower_case(temp_hash_string);
-
-                hash_list_lines.push_back(temp_hash_string);
-            }
-
-            last_position = position + 1;
+            ++count;
         }
-
-        position++;
-
-        if (position > hash_list_file_size)
-        {
-            done = true;
+    } else if (offset < count && limit) {
+        auto statement = query->select(limit, offset);
+        while (statement->next()) {
+            data.push_back(resource(index, *statement));
         }
     }
 
-    // Backup the stdio streambufs
-    std::streambuf * cin_streambuf  = std::cin.rdbuf();
-    std::streambuf * cout_streambuf = std::cout.rdbuf();
-    std::streambuf * cerr_streambuf = std::cerr.rdbuf();
+    reply(response, {{"total", count}, {"offset", offset}, {"limit", limit}, {"results", data}});
+}
 
-    FCGX_Request request;
+void register_routes(httplib::Server &server, const string &file, const Index &index,
+                     const string &catalog) {
+    server.Get("/health", [&](const Request &, Response &response) {
+        reply(response, {{"status", "ok"}, {"schema", 2}, {"entries", index.total}});
+    });
 
-    FCGX_Init();
-    FCGX_InitRequest(&request, 0, 0);
+    server.Get("/api/catalog", [&](const Request &, Response &response) {
+        response.set_content(catalog, "application/json");
+    });
+    server.Get(R"(/api/(versions|builds|chunks|packages|locations|stats|targets|linked|releases))",
+               [&](const Request &request, Response &response) {
+                   reply(response, index.catalog.at(request.matches[1].str()));
+               });
 
-    while (FCGX_Accept_r(&request) == 0) {
-        fcgi_streambuf cin_fcgi_streambuf(request.in);
-        fcgi_streambuf cout_fcgi_streambuf(request.out);
-        fcgi_streambuf cerr_fcgi_streambuf(request.err);
+    server.Get(R"(/api/resources/([A-Za-z0-9]{3,4})/([A-Fa-f0-9]{16}))",
+               [&](const Request &request, Response &response) {
+                   handle_resource(file, index, request, response);
+               });
 
-        std::cin.rdbuf(&cin_fcgi_streambuf);
-        std::cout.rdbuf(&cout_fcgi_streambuf);
-        std::cerr.rdbuf(&cerr_fcgi_streambuf);
+    server.Get(R"(/api/(search|compare|export))", [&](const Request &request, Response &response) {
+        handle_query(file, index, request, response);
+    });
+}
 
-        const char * uri = FCGX_GetParam("REQUEST_URI", request.envp);
+int main_server(const string &file, const string &host, int port) {
+    Database db(file);
+    Index index(db);
+    const auto catalog = index.catalog.dump();
 
-        std::string search_command = get_request_content(request);
-
-        std::string results = "Content-Type: application/json\r\n";
-
-        json reqJson = json::parse(search_command, nullptr, false);
-
-        if (reqJson.is_discarded()) {
-            results.append("Status: 400\r\n\r\n");
-            results.append("{\"error\": \"invalid request json\"}");
-        } else {
-            std::string search_string = "";
-
-            std::string results_per_page_string = "";
-            int results_per_page = 0;
-
-            std::string results_per_page_index_string = "";
-            int results_per_page_index = 0;
-
-            std::string resource_type_string = "";
-
-            bool request_is_ok = false;
-
-            int comma_count = 0;
-
-            bool containsAll = (reqJson.contains("search_term") && reqJson.contains("number_of_results") && reqJson.contains("resource_type") && reqJson.contains("page_number"));
-            bool correctTypes = (reqJson["search_term"].type_name() == "string" && reqJson["number_of_results"].type_name() == "number"
-                                && reqJson["resource_type"].type_name() == "string" && reqJson["page_number"].type_name() == "number");
-
-            if (containsAll && correctTypes) {
-                try {
-                    search_string = reqJson["search_term"].get<std::string>();
-
-                    results_per_page = reqJson["number_of_results"].get<int>();
-                    results_per_page_string = std::to_string(results_per_page);
-
-                    if(results_per_page < 0 ){
-                        results.append("Status: 400\r\n\r\n");
-                        results.append("{\"error\": \"number_of_results cannot be a negative value\"}");
-                        std::cout << results;
-                        continue;
-                    }
-
-                    if(results_per_page > 500) {
-                        results.append("Status: 400\r\n\r\n");
-                        results.append("{\"error\": \"number_of_results exceeds the limit of 500\"}");
-                        std::cout << results;
-                        continue;
-                    }
-
-                    resource_type_string = to_lower_case(reqJson["resource_type"].get<std::string>());
-
-                    results_per_page_index = reqJson["page_number"].get<int>();
-                    results_per_page_index_string = std::to_string(results_per_page_index);
-
-                    if (results_per_page_index < 0) {
-                        results.append("Status: 400\r\n\r\n");
-                        results.append("{\"error\": \"page_number cannot be a negative value\"}");
-                        std::cout << results;
-                        continue;
-                    }
-
-                    request_is_ok = true;
-                } catch (std::exception e) {
-                    results.append("Status: 400\r\n\r\n");
-                    results.append("{\"error\": \"invalid request json\"}");
-                }
-            } else {
-                results.append("Status: 400\r\n\r\n");
-                results.append("{\"error\": \"invalid request json\"}");
-            }
-
-            if (request_is_ok)
-            {
-                results.append("\r\n");
-                search_string = to_lower_case(search_string);
-
-                uint64_t current_index = 0;
-
-                uint64_t starting_index = results_per_page * results_per_page_index;
-                uint64_t ending_index = starting_index + results_per_page;
-
-                json outJson;
-                outJson["results"] = {};
-                outJson["number_of_results"] = results_per_page;
-                outJson["page_number"] = results_per_page_index;
-                for (int i = 0; i < hash_list_lines.size(); i++)
-                {
-                    json temp_json;
-                    if (hash_list_lines.at(i).find(search_string) != std::string::npos && ((hash_list_lines.at(i).substr(17,4).find(resource_type_string) != std::string::npos) || (resource_type_string == "any")))
-                    {
-                        if (current_index >= ending_index)
-                        {
-                            break;   
-                        }
-                        else if (current_index >= starting_index)
-                        {
-                            temp_json["hash"] = to_upper_case(hash_list_lines.at(i).substr(0,16));
-                            temp_json["type"] = to_upper_case(hash_list_lines.at(i).substr(17,4));
-                            temp_json["string"] = hash_list_lines.at(i).substr(22,hash_list_lines.at(i).size());
-
-                            outJson["results"].push_back(temp_json);
-                        }
-
-                        current_index++;
-                    }
-                }
-
-                results.append(outJson.dump());
-            }
+    httplib::Server server;
+    server.new_task_queue = [] { return new httplib::ThreadPool(4, 4, 64); };
+    server.set_payload_max_length(65536);
+    server.set_exception_handler([](const Request &, Response &response, exception_ptr error) {
+        try {
+            rethrow_exception(error);
+        } catch (const BadRequest &e) {
+            reply(response, {{"error", e.what()}}, 400);
+        } catch (const exception &e) {
+            cerr << e.what() << endl;
+            reply(response, {{"error", "Database request failed"}}, 500);
         }
+    });
 
-        std::cout << results;
+    register_routes(server, file, index, catalog);
+
+    cout << "HashSearch http://" << host << ":" << port << "/health (" << index.total << " entries)"
+         << endl;
+    return server.listen(host, port) ? 0 : 1;
+}
+} // namespace
+
+int main(int argc, char **argv) {
+    try {
+        int port = argc > 3 ? stoi(argv[3]) : 8000;
+        if (port < 1 || port > 65535) {
+            throw runtime_error("Invalid port");
+        }
+        return main_server(argc > 1 ? argv[1] : "site.db", argc > 2 ? argv[2] : "127.0.0.1", port);
+    } catch (const exception &e) {
+        cerr << e.what() << endl;
+        return 1;
     }
-
-    // restore stdio streambufs
-    std::cin.rdbuf(cin_streambuf);
-    std::cout.rdbuf(cout_streambuf);
-    std::cerr.rdbuf(cerr_streambuf);
-
-    return 0;
 }
