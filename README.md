@@ -38,6 +38,14 @@ compatibility database does not contain the required archive relationships.
 
 ## HTTP API
 
+GET /api/tree accepts the search filters and returns immediate folders
+and files. Pass a returned folder token as the URL-encoded folder parameter
+to expand it. The token unknown selects unassigned paths. Folder counts and
+total cover all matching descendants. The same offset and limit apply to
+folders and results independently. Continue until both folderCount and
+fileCount are exhausted.
+
+
 GET /health returns a status and the indexed row count. GET /api/catalog
 returns the small metadata needed for navigation and controls. Individual
 sections are available at /api/versions, /api/linked, /api/releases, /api/builds, /api/chunks,

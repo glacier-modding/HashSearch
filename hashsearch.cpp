@@ -8,6 +8,8 @@
 #include <iostream>
 #include <initializer_list>
 #include <memory>
+#include <map>
+#include <string_view>
 #include <stdexcept>
 #include <string>
 
@@ -473,6 +475,83 @@ json resource(const Index &index, Statement &statement) {
             {"markedDynamic", statement.integer(4) != 0}};
 }
 
+// Return immediate children only. Count descendants before paginating either list.
+json tree_page(Query &query, const Request &request, int limit, int offset) {
+    const auto folder = request.get_param_value("folder");
+    const bool unknown = folder == "unknown";
+    if (!folder.empty() && !unknown && (folder.back() != '/' || folder.find(']') != string::npos)) {
+        throw BadRequest("Invalid folder");
+    }
+
+    if (unknown) {
+        query.rows.sql += " AND path=''";
+    }
+
+    map<string, int, less<>> counts;
+    int total = 0;
+    int fileCount = 0;
+    auto files = json::array();
+    auto statement = query.select();
+    while (statement->next()) {
+        const auto rawPath = statement->text(2);
+        string_view path(rawPath);
+        // Nested paths like [[assembly:/...].fx] share the same folder hierarchy.
+        while (!path.empty() && path.front() == '[') {
+            path.remove_prefix(1);
+        }
+        if (!unknown && path.substr(0, folder.size()) != folder) {
+            continue;
+        }
+        ++total;
+        if (!unknown) {
+            if (rawPath.empty()) {
+                ++counts["unknown"];
+                continue;
+            }
+
+            // Ignore slashes in parameters after the first closing bracket.
+            const auto slash = path.find('/', folder.size());
+            if (slash < path.find(']')) {
+                auto child = path.substr(0, slash + 1);
+                auto it = counts.find(child);
+                if (it == counts.end()) {
+                    counts.emplace(string(child), 1);
+                } else {
+                    ++it->second;
+                }
+                continue;
+            }
+        }
+
+        if (fileCount++ >= offset && files.size() < static_cast<size_t>(limit)) {
+            files.push_back(resource(query.index, *statement));
+        }
+    }
+
+    auto folders = json::array();
+    int position = 0;
+    for (const auto &[prefix, count] : counts) {
+        if (position++ < offset) {
+            continue;
+        }
+        if (folders.size() >= static_cast<size_t>(limit)) {
+            break;
+        }
+
+        string name = prefix == "unknown" ? "Unknown paths" : prefix.substr(folder.size());
+        if (prefix != "unknown") {
+            name.pop_back();
+            if (name.empty()) {
+                name = "/";
+            }
+        }
+        folders.push_back({{"name", name}, {"folder", prefix}, {"count", count}});
+    }
+
+    return {{"total", total}, {"folderCount", counts.size()}, {"fileCount", fileCount},
+            {"folders", folders}, {"results", files}, {"offset", offset}, {"limit", limit}};
+}
+
 void csv_export(Response &response, shared_ptr<Query> query) {
     response.set_header("Content-Disposition", "attachment; filename=hitmandb.csv");
     auto rows = shared_ptr<Statement>(query->select());
@@ -542,6 +621,11 @@ void handle_query(const string &file, const Index &index, const Request &request
         },
         const_cast<Request *>(&request));
 
+    if (route == "tree") {
+        reply(response, tree_page(*query, request, limit, offset));
+        return;
+    }
+
     int count = query->textSearch ? 0 : query->count();
     auto data = json::array();
     if (query->textSearch) {
@@ -582,7 +666,7 @@ void register_routes(httplib::Server &server, const string &file, const Index &i
                    handle_resource(file, index, request, response);
                });
 
-    server.Get(R"(/api/(search|compare|export))", [&](const Request &request, Response &response) {
+    server.Get(R"(/api/(search|compare|export|tree))", [&](const Request &request, Response &response) {
         handle_query(file, index, request, response);
     });
 }

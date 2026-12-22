@@ -38,7 +38,7 @@ def fixture(tmp):
     save('elusive_targets',[dict(codename='Mint Julep',name='The Congressman',location='Sapienza')])
     save('releases',[dict(game='h2',version='2.0.0',steamManifestId='55'),
                      dict(game='h2',version='2.0.0',variant='hotfix.1',steamManifestId='66',elusiveTargetIds=[0])])
-    save('paths/TEMP',[dict(hash=A,path='Foo%_a,"b"'),dict(hash=B,path='Mint_Julep',dynamicResource=True)])
+    save('paths/TEMP',[dict(hash=A,path='Foo%_a,"b"'),dict(hash=B,path='[[assembly:/test_100%/Mint_Julep].fx].pc_mate',dynamicResource=True)])
     build(tmp,tmp/'site.db',tmp)
 
 
@@ -105,6 +105,24 @@ class Api(unittest.TestCase):
         self.assertEqual(self.query(kind='dlc',store='steam',location_key='dlc8')['total'],2)
         self.assertEqual(self.query(status='DEL')['total'],1)
         self.assertEqual(self.query(dynamic='yes',et='Mint Julep')['total'],1)
+
+    def test_tree(self):
+        root = self.query('tree')
+        self.assertEqual(root['total'], 3)
+        self.assertEqual(root['folders'], [
+            {'name': 'assembly:', 'folder': 'assembly:/', 'count': 1},
+            {'name': 'Unknown paths', 'folder': 'unknown', 'count': 1},
+        ])
+        self.assertEqual(root['results'][0]['hash'], A)
+        self.assertEqual(self.query('tree', offset=1, limit=1)['folders'][0]['folder'], 'unknown')
+        child = self.query('tree', folder='assembly:/', game='h2', dynamic='yes')
+        prefix = child['folders'][0]['folder']
+        self.assertEqual(prefix, 'assembly:/test_100%/')
+        self.assertEqual(self.query('tree', folder=prefix, q='mint')['results'][0]['hash'], B)
+        self.assertEqual(self.query('tree', folder=prefix, known='no')['total'], 0)
+        self.assertEqual(self.query('tree', folder='unknown')['results'][0]['hash'], C)
+        self.assertEqual(self.query('tree', folder='unknown', status='DEL')['results'][0]['hash'], A)
+        self.assertEqual(self.get('/api/tree?folder=bad')[0], 400)
 
     def test_lookup(self):
         self.assertEqual(self.query('resources/temp/'+B.lower())['resourcePackages'],[0,1])
