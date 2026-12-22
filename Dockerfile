@@ -16,8 +16,10 @@ COPY --from=build /build/hashsearch /app/hashsearch
 COPY LICENSE /app/licenses/
 COPY --from=build /build/licenses/ /app/licenses/
 COPY --chmod=755 entrypoint.sh /app/entrypoint.sh
-COPY --chown=10001:10001 --chmod=444 site.db /data/site.db
+COPY site.db /data/site.db
+RUN chmod 0755 /data && chmod 0444 /data/site.db
 USER 10001:10001
+RUN test -f /data/site.db && test -r /data/site.db && test -s /data/site.db
 EXPOSE 8000
 HEALTHCHECK --start-period=15s --interval=30s --timeout=5s --retries=3 \
   CMD curl -fsS "http://127.0.0.1:${PORT:-8000}/health" || exit 1
