@@ -1,8 +1,10 @@
 # HashSearch
 
-C++17, cpp-httplib and read-only SQLite, serving the API for [HitmanDB](https://github.com/glacier-modding/hitmandb.glaciermodding.org).
-Based on glacier-modding/HashSearch 4711a7d22ab295693a6e69362701039d6c5d254c,
-originally written by 2kpr. See LICENSE. Third-party notices are copied to build/licenses/ and /app/licenses/ in Docker.
+HashSearch serves the API for [HitmanDB](https://github.com/glacier-modding/hitmandb.glaciermodding.org)
+using C++17, cpp-httplib and a read-only SQLite database.
+
+Originally written by 2kpr. See [LICENSE](LICENSE) for licensing information.
+Third-party notices are copied to `build/licenses/` and to `/app/licenses/` in Docker.
 
 ## Build the database
 
