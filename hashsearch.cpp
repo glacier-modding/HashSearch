@@ -3,6 +3,8 @@
 #include <nlohmann/json.hpp>
 
 #include <charconv>
+#include <cstdlib>
+#include <utility>
 #include <algorithm>
 #include <vector>
 #include <iostream>
@@ -139,7 +141,22 @@ string choice(const Request &request, const string &key, initializer_list<string
     return v;
 }
 
+// Pack searchable text in primary-key order. A NUL separates HASH.TYPE from
+// the path so a literal match cannot cross the two fields.
+struct SearchBlock {
+    string type;
+    string text;
+    vector<size_t> offsets{0};
+
+    explicit SearchBlock(string key) : type(move(key)) {}
+
+    string_view row(size_t i) const {
+        return string_view(text).substr(offsets[i], offsets[i + 1] - offsets[i]);
+    }
+};
+
 struct Index {
+    vector<SearchBlock> blocks;
     json catalog;
     vector<vector<int>> members;
     vector<bool> shared;
@@ -163,6 +180,22 @@ struct Index {
         packages = static_cast<int>(catalog.at("packages").size());
         for (auto &stat : catalog.at("stats")) {
             total += stat.at(0).get<int>();
+        }
+
+        // Keep this optional for memory-constrained deployments.
+        if (!getenv("HASHSEARCH_DISABLE_TEXT_CACHE")) {
+            Statement rows(db, "SELECT type, lower(hash||'.'||type||char(0)||path) "
+                               "FROM resources WHERE type<>'DEL' ORDER BY type,hash");
+            while (rows.next()) {
+                auto type = rows.text(0);
+                if (blocks.empty() || blocks.back().type != type ||
+                    blocks.back().text.size() >= 1024 * 1024) {
+                    blocks.emplace_back(type);
+                }
+                auto &block = blocks.back();
+                block.text += rows.text(1);
+                block.offsets.push_back(block.text.size());
+            }
         }
 
         Statement sets(db, "SELECT id,members,shared FROM package_sets ORDER BY id");
@@ -600,6 +633,63 @@ void handle_resource(const string &file, const Index &index, const Request &requ
     }
 }
 
+// Only use the packed scan for simple searches. All other filters, exact
+// hashes and non-search endpoints use the original SQLite query.
+bool simple_search(const Request &request, const Query &query) {
+    if (!query.textSearch || query.index.blocks.empty() ||
+        request.get_param_value("q").find('\0') != string::npos) {
+        return false;
+    }
+    for (const auto &[key, value] : request.params) {
+        if (key != "q" && key != "type" && key != "limit" && key != "offset") {
+            return false;
+        }
+    }
+    return true;
+}
+
+json search_page(Query &query, const Request &request, int limit, int offset) {
+    const string needle = lower_ascii(request.get_param_value("q"));
+    vector<string> types;
+    for (const auto &[key, value] : request.params) {
+        if (key == "type" && !value.empty()) {
+            types.push_back(value);
+        }
+    }
+
+    Statement lookup(query.db,
+                     "SELECT hash,type,path,sid,dynamic FROM resources WHERE type=? AND hash=?");
+    auto results = json::array();
+    int total = 0;
+    for (const auto &block : query.index.blocks) {
+        if (!types.empty() && find(types.begin(), types.end(), block.type) == types.end()) {
+            continue;
+        }
+        if (request.is_connection_closed()) {
+            return nullptr;
+        }
+
+        for (size_t i = 0; i + 1 < block.offsets.size(); ++i) {
+            const auto row = block.row(i);
+            if (row.find(needle) == string_view::npos) {
+                continue;
+            }
+            // Continue counting after the page fills, without reading SQLite.
+            if (total++ < offset || results.size() >= static_cast<size_t>(limit)) {
+                continue;
+            }
+            lookup.bind(1, block.type);
+            lookup.bind(2, upper_ascii(string(row.substr(0, 16))));
+            if (!lookup.next()) {
+                throw runtime_error("Missing indexed resource");
+            }
+            results.push_back(resource(query.index, lookup));
+            lookup.reset();
+        }
+    }
+    return {{"total", total}, {"offset", offset}, {"limit", limit}, {"results", results}};
+}
+
 void handle_query(const string &file, const Index &index, const Request &request,
                   Response &response) {
     auto route = request.matches[1].str();
@@ -620,6 +710,11 @@ void handle_query(const string &file, const Index &index, const Request &request
             return static_cast<const Request *>(context)->is_connection_closed() ? 1 : 0;
         },
         const_cast<Request *>(&request));
+
+    if (route == "search" && simple_search(request, *query)) {
+        reply(response, search_page(*query, request, limit, offset));
+        return;
+    }
 
     if (route == "tree") {
         reply(response, tree_page(*query, request, limit, offset));

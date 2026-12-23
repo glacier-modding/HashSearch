@@ -131,6 +131,23 @@ class Api(unittest.TestCase):
         self.assertEqual(self.query(q='mint_julep')['total'],1)
         self.assertEqual(self.query(q='x% OR 1=1')['total'],0)
 
+    def test_text_search(self):
+        # Explicit status uses the SQL path for comparison.
+        for term in ['MiNt', 'Foo%_', '"b"', '0b.te', '.temp', 'missing', 'tempfoo']:
+            with self.subTest(term=term):
+                self.assertEqual(self.query(q=term), self.query(q=term, status='present'))
+
+        page = self.query(q='.temp', type=['TEMP', 'TBLU'], offset=1, limit=1)
+        self.assertEqual(page['total'], 3)
+        self.assertEqual([row['hash'] for row in page['results']], [B])
+        self.assertEqual(self.query(q='temp', limit=0)['results'], [])
+        self.assertEqual(self.query(q='temp', type='TBLU')['total'], 0)
+        self.assertEqual(self.query(q='temp', known='no')['total'], 1)
+        self.assertEqual(self.query(q='temp', game='h2')['total'], 2)
+        self.assertEqual(self.query(q='.DEL')['total'], 0)
+        self.assertEqual(self.query(q=A.lower())['total'], 1)
+        self.assertEqual(self.query(q='tempfoo')['total'], 0)
+
     def test_diff(self):
         for mode,h in [('add',C),('lost',A),('same',B),('del',A)]:
             self.assertEqual(self.query('compare',a=0,b=1,mode=mode)['results'][0]['hash'],h)
