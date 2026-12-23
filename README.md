@@ -64,7 +64,7 @@ all matching records, ignoring pagination. Use the same query including
 a, b and mode to export comparisons. The previous POST /search is retired.
 
 - q matches hash.type or path with ASCII case-insensitive literal substrings.
-  A 16-digit hex query is an exact hash lookup. Broad text searches can scan
+  A 16-digit hex query is an exact hash lookup. Partial text searches can scan
   the full index. The browser waits 300 ms after typing and cancels stale queries.
 - type, game, version, location, release, store, archive and location_key support
   repeated values. Values within a filter are alternatives. Different filters
@@ -79,6 +79,20 @@ a, b and mode to export comparisons. The previous POST /search is retired.
 - a and b identify packages. mode=add, lost, same or del selects only B,
   only A, both or explicit hash deletions in B, respectively.
 - tests/api.py builds a fixture and exercises HTTP on localhost.
+
+## Search performance
+
+At startup the server packs lowercase hashes, types and paths into a shared
+read-only memory cache. Plain substring searches on `/api/search` with optional
+`type`, `limit` and `offset` scan this cache in result order. SQLite supplies
+the full records for the requested page. Exact hashes, advanced filters,
+comparisons, exports and tree queries continue to use SQLite directly.
+
+The cache added about 280 MiB to the working set in a local test with 1.66 million
+non-deletion records. Memory use varies with the size of the indexed paths.
+For a smaller footprint set `HASHSEARCH_DISABLE_TEXT_CACHE=1` before starting
+the server. Leave the variable unset to enable the cache. This requires no
+database migration or client changes.
 
 ## Docker and GHCR
 
