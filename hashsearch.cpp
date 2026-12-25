@@ -20,6 +20,7 @@
 #include <initializer_list>
 #include <memory>
 #include <map>
+#include <set>
 #include <string_view>
 #include <stdexcept>
 #include <string>
@@ -795,6 +796,7 @@ void register_routes(httplib::Server &server, const string &file, const Index &i
 int main_server(const string &file, const string &host, int port) {
     Database db(file);
     Index index(db);
+    index.catalog["repositoryStats"] = repository_api::statistics(db);
     media::Refresh images(db, index.catalog);
 
     httplib::Server server;

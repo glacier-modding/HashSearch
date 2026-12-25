@@ -260,6 +260,29 @@ class MediaRefresh(Server):
         self.assertEqual(self.query(route, snapshot=0, image='unavailable')['total'], 0)
 
 
+class RepositoryStatistics(Server):
+    @staticmethod
+    def make_fixture(directory):
+        repository_fixture(directory)
+        db = sqlite3.connect(directory / 'site.db')
+        try:
+            # Share one snapshot across games and duplicate its contents under a new ID.
+            db.execute("INSERT INTO snapshots SELECT 2,0,build,package,game,source,archive "
+                       "FROM snapshots WHERE id=1")
+            db.execute("INSERT INTO snapshots SELECT 3,2,build,package,game,source,archive "
+                       "FROM snapshots WHERE id=1")
+            db.execute("INSERT INTO membership SELECT 2,guid,revision FROM membership WHERE content=0")
+            db.commit()
+        finally:
+            db.close()
+
+    def test_statistics_by_game(self):
+        self.assertEqual(self.query('catalog')['repositoryStats'], {
+            'h1': dict(uniqueIds=2, revisions=2, snapshots=1),
+            'h2': dict(uniqueIds=2, revisions=3, snapshots=2),
+        })
+
+
 class Repository(Server):
     make_fixture = staticmethod(repository_fixture)
 

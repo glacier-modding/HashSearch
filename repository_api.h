@@ -1,5 +1,37 @@
 // Included inside the server's private namespace, after the SQLite and HTTP helpers.
 namespace repository_api {
+// Compute once at startup. Different archives can contain identical revision sets.
+json statistics(Database &db) {
+    json result = json::object();
+    Statement games(db, "SELECT DISTINCT game FROM snapshots");
+    Statement contents(db, "SELECT DISTINCT content FROM snapshots WHERE game=?");
+    Statement members(db, "SELECT revision,guid FROM membership WHERE content=? ORDER BY guid");
+    while (games.next()) {
+        const string game = games.text(0);
+        unordered_set<string> ids;
+        unordered_set<int> revisions;
+        set<vector<int>> snapshots;
+        contents.bind(1, game);
+        while (contents.next()) {
+            vector<int> snapshot;
+            members.bind(1, contents.integer(0));
+            while (members.next()) {
+                const int revision = members.integer(0);
+                snapshot.push_back(revision);
+                if (revisions.insert(revision).second) {
+                    ids.insert(members.text(1));
+                }
+            }
+            members.reset();
+            snapshots.insert(move(snapshot));
+        }
+        contents.reset();
+        result[game] = {{"uniqueIds", ids.size()}, {"revisions", revisions.size()},
+                        {"snapshots", snapshots.size()}};
+    }
+    return result;
+}
+
 struct Snapshot {
     int id;
     int content;
