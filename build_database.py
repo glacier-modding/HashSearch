@@ -9,6 +9,9 @@ import re
 import sqlite3
 import tempfile
 
+from dynamic import append_dynamic
+from repository import import_repository
+
 
 def encode(obj):
     return json.dumps(obj, ensure_ascii=False, separators=(',', ':'))
@@ -106,6 +109,7 @@ def prepare_scopes(catalog):
                     scopes.add((
                         package_id, build_id, game, storefront, release,
                         location_key or '', place, chunk['name'],
+                        build_info.get('serverVersion', ''),
                     ))
 
     if not all(package_games):
@@ -116,14 +120,15 @@ def prepare_scopes(catalog):
 
 def create_schema(db):
     db.executescript("""
-        PRAGMA user_version=2;
+        PRAGMA user_version=3;
         PRAGMA page_size=8192;
         PRAGMA journal_mode=OFF;
         PRAGMA synchronous=OFF;
         PRAGMA cache_size=-98304;
         CREATE TABLE catalog(name TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE scope(package INTEGER, build INTEGER, game TEXT, store TEXT,
-                           version TEXT, location_key TEXT, location TEXT, archive TEXT);
+                           version TEXT, location_key TEXT, location TEXT, archive TEXT,
+                           server_version TEXT);
         CREATE TABLE package_sets(id INTEGER PRIMARY KEY, members TEXT NOT NULL, shared INTEGER);
         CREATE TABLE resources(type TEXT, hash TEXT, path TEXT NOT NULL, sid INTEGER NOT NULL,
                                dynamic INTEGER NOT NULL, PRIMARY KEY(type,hash)) WITHOUT ROWID;
@@ -152,13 +157,15 @@ def load_paths(file):
     }
 
 
-def insert_resource_type(db, file, paths, set_count, totals):
+def insert_resource_type(db, file, paths, set_count, totals, dynamic_types):
     """Stream one type into SQLite so its lookup tables can be released together."""
     resource_type = file.stem
     if not re.fullmatch('[A-Z0-9]{4}|DEL', resource_type):
         raise ValueError(resource_type)
 
-    resources = json.loads(file.read_bytes())
+    resources = json.loads(file.read_bytes()) if file.exists() else {}
+    extra = (dynamic_types or {}).get(resource_type, {})
+    resources.update(extra)
     path_lookup = load_paths(paths / file.name)
     deleted = resource_type == 'DEL'
     known = 0
@@ -171,6 +178,8 @@ def insert_resource_type(db, file, paths, set_count, totals):
                 raise ValueError((resource_type, resource_hash, set_id))
 
             path, dynamic = path_lookup.get(resource_hash, ('', False))
+            if dynamic_types is not None:
+                dynamic = resource_hash in extra
             known += bool(path)
             totals[set_id, deleted] += 1
             yield resource_type, resource_hash, path, set_id, dynamic
@@ -190,20 +199,28 @@ def validate_counts(packages, package_sets, totals):
         raise ValueError('Package counts do not match source')
 
 
-def populate_database(db, directory, paths, catalog, package_sets):
+def populate_database(db, directory, paths, catalog, package_sets, media=None):
+    dynamic = append_dynamic(directory / 'dynamic', catalog, package_sets)
     scopes, package_games = prepare_scopes(catalog)
-    db.executemany('INSERT INTO scope VALUES (?, ?, ?, ?, ?, ?, ?, ?)', sorted(scopes))
+    db.executemany('INSERT INTO scope VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', sorted(scopes))
     insert_package_sets(db, package_sets, package_games)
 
     totals = Counter()
     stats = catalog['stats']
-    for file in sorted((directory / 'resources').glob('*.json')):
-        stats[file.stem] = insert_resource_type(db, file, paths, len(package_sets), totals)
+    files = set((directory / 'resources').glob('*.json'))
+    for kind in dynamic or {}:
+        files.add(directory / 'resources' / (kind + '.json'))
+    for file in sorted(files):
+        stats[file.stem] = insert_resource_type(
+            db, file, paths, len(package_sets), totals, dynamic
+        )
 
     if 'DEL' not in stats or not any(known for _, known in stats.values()):
         raise ValueError('Missing DEL metadata or no resource paths matched')
     validate_counts(catalog['packages'], package_sets, totals)
 
+    db.execute('CREATE INDEX by_hash ON resources(hash)')
+    import_repository(db, directory / 'repository', catalog, media)
     db.executemany(
         'INSERT INTO catalog VALUES (?, ?)',
         ((key, encode(value)) for key, value in catalog.items()),
@@ -213,7 +230,6 @@ def populate_database(db, directory, paths, catalog, package_sets):
 
 def finalize_database(db):
     db.executescript("""
-        CREATE INDEX by_hash ON resources(hash);
         CREATE INDEX by_set ON resources(sid);
         CREATE INDEX by_status ON resources(type,sid,path<>'');
         ANALYZE;
@@ -223,7 +239,7 @@ def finalize_database(db):
         raise ValueError('SQLite integrity check failed')
 
 
-def build(data, dest, hashes):
+def build(data, dest, hashes, media=None):
     paths = hashes / 'paths'
     if not paths.is_dir():
         raise ValueError(f'Missing paths directory: {paths}')
@@ -239,7 +255,7 @@ def build(data, dest, hashes):
     try:
         with closing(sqlite3.connect(staging)) as db:
             create_schema(db)
-            entries = populate_database(db, data, paths, catalog, package_sets)
+            entries = populate_database(db, data, paths, catalog, package_sets, media)
             finalize_database(db)
 
         os.replace(staging, destination)
@@ -257,5 +273,6 @@ if __name__ == '__main__':
     cli.add_argument('--metadata', type=Path, required=True)
     cli.add_argument('--hashes', type=Path, required=True)
     cli.add_argument('--output', type=Path, required=True)
+    cli.add_argument('--media', type=Path, help='HITMAPS asset index')
     args = cli.parse_args()
-    build(args.metadata, args.output, args.hashes)
+    build(args.metadata, args.output, args.hashes, args.media)

@@ -6,3 +6,8 @@
 !entrypoint.sh
 !LICENSE
 !site.db
+
+!repository_api.h
+!dynamic.py
+!repository.py
+!tests/**

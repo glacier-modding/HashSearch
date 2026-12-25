@@ -42,13 +42,15 @@ def fixture(tmp):
     build(tmp,tmp/'site.db',tmp)
 
 
-class Api(unittest.TestCase):
+class Server(unittest.TestCase):
+    make_fixture = staticmethod(fixture)
+
     @classmethod
     def setUpClass(cls):
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
         directory = Path(tmp.name)
-        fixture(directory)
+        cls.make_fixture(directory)
         with socket.socket() as sock:
             sock.bind(('127.0.0.1',0))
             cls.port=sock.getsockname()[1]
@@ -80,6 +82,8 @@ class Api(unittest.TestCase):
         self.assertEqual(code,200,text[:200])
         return json.loads(text)
 
+
+class Api(Server):
     def test_api_only(self):
         self.assertEqual(self.get('/')[0],404)
         self.assertEqual(self.get('/app.js')[0],404)
@@ -166,6 +170,86 @@ class Api(unittest.TestCase):
     def test_concurrent(self):
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
             self.assertEqual(list(pool.map(lambda i:self.query(package=i%2)['total'],range(32))),[2]*32)
+
+
+GUID = '00abcdef-1234-4321-abcd-123456789012'
+OTHER = '00abcdef-1234-4321-abcd-123456789013'
+
+
+def repository_fixture(tmp):
+    fixture(tmp)
+
+    def save(name, value):
+        file = tmp / (name + '.json')
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(json.dumps(value))
+
+    save('resource_packages', [[0, 5, 0], [1, 2, 1]])
+    save('resources/REPO', {A: 0})
+    save('resources/ORES', {B: 0})
+    save('resources/GFXI', {C: 0})
+    save('paths/GFXI', [dict(hash=C, path='test.pc_gfx')])
+    save('dynamic/builds', [dict(game='h2', releaseIds=[0], serverVersion='7.4.0',
+                                 resourcePackages=[0])])
+    save('dynamic/resource_packages', [['dynamic.rpkg', 2]])
+    save('dynamic/resource_package_sets', [[0]])
+    save('dynamic/resources/REPO', {A: 0})
+    save('dynamic/resources/LOCR', {B: 0})
+    save('repository/repositories', [dict(hash=A, sources=[[0, 0]]),
+                                      dict(hash=A, sources=[], dynamicBuildIds=[0])])
+    save('repository/ores', [dict(hash=B, sources=[[0, 0]])])
+    save('repository/ores_sets', [[0]])
+    save('repository/image_mappings', [['images/demo.jpg', C, 0]])
+    save('repository/repository_sets', [[0], [1]])
+    save('repository/entries/00', [
+        [GUID, 0, dict(Name='Alpha', ItemType=1, Nested=[OTHER], Image='images/demo.jpg')],
+        [GUID, 1, dict(Name='Bravo', ItemType=1, Nested=[OTHER])],
+        [OTHER, 0, dict(Name='Agent', OutfitVariationIndex=2)],
+    ])
+    save('media', {'hitman3/demo.jpg': 'img/hitman3/demo.jpg'})
+    build(tmp, tmp / 'site.db', tmp, tmp / 'media.json')
+
+
+class Repository(Server):
+    make_fixture = staticmethod(repository_fixture)
+
+    def test_dynamic_archives(self):
+        self.assertEqual(self.query('catalog')['dynamicCount'], 2)
+        self.assertEqual(self.query(kind='dynamic', serverVersion='7.4.0')['total'], 2)
+        self.assertEqual(self.query(version='2.0.0', store='dynamic')['total'], 2)
+        self.assertEqual(self.query(dynamic='yes', type='TEMP')['total'], 0)
+        self.assertEqual(self.query('resources/REPO/' + A)['resourcePackages'], [0, 2])
+        self.assertEqual(self.query('compare', a=0, b=2, mode='same')['total'], 1)
+        self.assertEqual(self.query('repository/snapshots', source='dynamic')[0]['build'], 2)
+
+    def test_search_and_detail(self):
+        route = 'repository/entries'
+        self.assertEqual(self.query('repository/categories', snapshot=0), {'NPC': 1, 'Item': 1})
+        self.assertEqual(self.query(route, snapshot=0, category='NPC')['total'], 1)
+        self.assertEqual(self.query(route, snapshot=0, field='json', q='nested')['total'], 1)
+        self.assertEqual(self.query(route, snapshot=0, image='available')['total'], 1)
+        self.assertEqual(self.query(route, snapshot=0, field='gfxi', q=C)['total'], 1)
+        self.assertEqual(self.query(route, snapshot=1, field='gfxi', q=C)['total'], 0)
+        detail = self.query(route + '/' + GUID.upper(), snapshot=0)
+        self.assertEqual(detail['mappings'][0]['path'], 'test.pc_gfx')
+        self.assertEqual(detail['entry']['ID_'], GUID)
+        self.assertEqual(self.get('/api/' + route + '?snapshot=99')[0], 400)
+        self.assertEqual(self.get('/api/' + route + '/' + OTHER + '?snapshot=1')[0], 404)
+
+    def test_references_history_comparison(self):
+        route = 'repository/entries/'
+        refs = route + GUID + '/references'
+        self.assertEqual(self.query(refs, snapshot=0)['outgoing'][0]['id'], OTHER)
+        self.assertEqual(self.query(refs, snapshot=1)['outgoing'], [])
+        incoming = self.query(route + OTHER + '/references', snapshot=0)['incoming']
+        self.assertEqual(incoming[0]['id'], GUID)
+        self.assertEqual(len(self.query(route + GUID + '/history')), 2)
+        diff = self.query(route + GUID + '/compare', before=0, after=1)
+        self.assertEqual(diff['after']['entry']['Name'], 'Bravo')
+        self.assertTrue(diff['changes'])
+        removed = self.query(route + OTHER + '/compare', before=0, after=1)
+        self.assertIsNone(removed['after'])
+
 
 
 if __name__=='__main__':

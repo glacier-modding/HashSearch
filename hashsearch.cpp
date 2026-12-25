@@ -165,8 +165,8 @@ struct Index {
 
     explicit Index(Database &db) {
         Statement version(db, "PRAGMA user_version");
-        if (!version.next() || version.integer(0) != 2) {
-            throw runtime_error("Expected HitmanDB site schema 2");
+        if (!version.next() || version.integer(0) != 3) {
+            throw runtime_error("Expected HitmanDB site schema 3");
         }
 
         Statement info(db, "SELECT name,value FROM catalog");
@@ -258,6 +258,8 @@ string compact(string s) {
     return s;
 }
 
+#include "repository_api.h"
+
 struct Query {
     const Index &index;
     vector<unsigned char> mask;
@@ -295,7 +297,11 @@ private:
             }
         }
 
-        string kind = choice(request, "kind", {"base", "patch", "dlc", "language"});
+        string kind = choice(request, "kind", {"base", "patch", "dlc", "language", "dynamic"});
+        if (kind == "dynamic") {
+            scopes.sql += " AND store='dynamic'";
+        }
+        scopes.values(request, "serverVersion", "server_version");
         if (kind == "base") {
             scopes.sql += " AND (archive GLOB 'chunk[0-9]*.rpkg' "
                           "OR archive GLOB '*.pc_package') "
@@ -744,8 +750,15 @@ void handle_query(const string &file, const Index &index, const Request &request
 
 void register_routes(httplib::Server &server, const string &file, const Index &index,
                      const string &catalog) {
+    auto repository = [&](const Request &request, Response &response) {
+        repository_api::handle(file, request, response);
+    };
+    server.Get(R"(/api/repository/(snapshots|entries|categories))", repository);
+    server.Get(R"(/api/repository/entries/([a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})(?:/(references|history|compare))?)",
+               repository);
+
     server.Get("/health", [&](const Request &, Response &response) {
-        reply(response, {{"status", "ok"}, {"schema", 2}, {"entries", index.total}});
+        reply(response, {{"status", "ok"}, {"schema", 3}, {"entries", index.total}});
     });
 
     server.Get("/api/catalog", [&](const Request &, Response &response) {

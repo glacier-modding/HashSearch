@@ -13,13 +13,24 @@ alongside HashSearch. Run from the HashSearch root with Python 3.9+.
 
     python build_database.py --metadata ../Hitman-Metadata --hashes ../Hitman-Hashes --output site.db
 
-Resource membership comes from resources/*.json. Paths and dynamic flags
-are joined by type and hash from paths/*.json. A missing path stays unknown.
+Regular and dynamic membership come from `resources/` and `dynamic/resources/`.
+Paths are joined by type and hash from Hitman-Hashes. With the dynamic catalog
+present, archive membership determines the dynamic flag. Older inputs without
+that folder fall back to the path flag. A missing path stays unknown.
 New archive members require an update to Hitman-Metadata. Builds can link
 to multiple releases. Release target IDs index the elusive_targets array.
 The generator checks archive totals and SQLite integrity before replacing
 the output. Stop a running local instance before replacing its database.
 Keep the generated database out of Git.
+
+### Optional HITMAPS index
+
+Run `python index_media.py media.json` and pass `--media media.json` to the builder
+to include HITMAPS URLs. CI does this before building SQLite. The helper requests
+directory listings for the preview's HITMAN 2 and 3 image folders. It stores filenames
+only and logs unavailable directories. Missing listings can reduce coverage. Without
+a listing, REPO image paths and ORES mappings remain available. No HTTP request
+is needed to serve a repository query.
 
 ## Build from source
 
@@ -35,7 +46,7 @@ build/_deps/. The runtime container needs no dependency downloads.
     ./build/hashsearch site.db 127.0.0.1 8047
 
 On Visual Studio generators the executable is build/Release/hashsearch.exe.
-The service expects site schema 2. A legacy text list or the previous
+The service expects site schema 3. A legacy text list or the previous
 compatibility database does not contain the required archive relationships.
 
 ## HTTP API
@@ -72,15 +83,56 @@ a, b and mode to export comparisons. The previous POST /search is retired.
   repeated values. Values within a filter are alternatives. Different filters
   must match together. Use release=h1%201.1.2%20(hotfix%202) to scope a version
   to its game. Use build or package for an individual zero-based record ID.
-- known=yes|no, dynamic=yes|no, exclusive=one|multi, kind=base|patch|dlc|language,
-  status=present|DEL. A missing dynamic flag means unmarked. The UI disables
-  distribution filtering if no source entry is marked.
+- known=yes|no, dynamic=yes|no, exclusive=one|multi, kind=base|patch|dlc|language|dynamic,
+  status=present|DEL. Use kind=dynamic to restrict archive membership and
+  dynamic=yes to find resources present in any dynamic archive. A resource
+  shared across archive types has a single result with both sets of packages.
 - et matches a normalized codename in known paths, not confirmed ownership.
   Locations identify archives, including shared content. This is historical
   membership, not a reconstruction of patch precedence or live ET availability.
 - a and b identify packages. mode=add, lost, same or del selects only B,
   only A, both or explicit hash deletions in B, respectively.
 - tests/api.py builds a fixture and exercises HTTP on localhost.
+
+## Dynamic archives
+
+Schema 3 requires rebuilding the database. The catalog appends dynamic records
+after regular builds and packages. `dynamicBuildStart` and `dynamicPackageStart`
+give the first appended indexes. Dynamic builds include `dynamicBuildId`,
+`serverVersion`, `storefront: "dynamic"` and global `resourcePackages` IDs.
+Use the linked release labels for client versions. Server-only records use
+a server label. Filter search, tree and export by `serverVersion=7.3.446` or
+`kind=dynamic`. Pass global package IDs to the existing comparison endpoint.
+
+## Repository API
+
+Snapshot IDs are zero-based within a database build. Fetch the catalog and
+snapshots together after a rebuild. A snapshot identifies a build and archive,
+while `content` groups snapshots with the same extracted payload.
+
+| GET route under `/api/repository/` | Parameters and response |
+| --- | --- |
+| `snapshots` | Array with id, build, package, archive, content, game and source. Filter by game, archive, build or source (regular or dynamic). |
+| `categories?snapshot=0` | Category names mapped to counts. |
+| `entries?snapshot=0` | Page with results, total, offset and limit (default 50, maximum 250). |
+| `entries/{guid}?snapshot=0` | Original entry JSON, revision, label, category, images, ORES mappings and resolved resource paths. |
+| `entries/{guid}/references?snapshot=0` | Incoming and outgoing entries in that snapshot. Supports q and category. |
+| `entries/{guid}/history` | Snapshot and revision pairs. Filter by game, source or archive. Use catalog dates for chronological ordering. |
+| `entries/{guid}/compare?before=0&after=1` | Both details and an RFC 6902 patch. An absent side is null. Both absent returns 404. |
+
+Entry lists accept repeated `category`, `q` (literal text, up to 512 bytes) and
+`field=name|json|gfxi|all`. Name search covers GUIDs, labels and categories.
+The default searches these and JSON, plus exact 16-digit GFXI hashes. JSON
+search scans the selected content. Debounce queries in the client.
+Category priority follows [GlacierKit](https://github.com/atampy25/glacierkit/blob/main/src-tauri/src/event_handling/repository_patch.rs)
+with additional rules for earlier builds and thumbnails.
+
+`image=any` requires an image path, `none` selects entries without one,
+`available` requires an indexed URL and `unavailable` requires paths with
+no indexed URL. Check `repositoryMediaIndexed` in the catalog first.
+URLs reflect the build-time index, not a live availability check.
+Mappings are scoped to the selected build. Dynamic archives have no ORES files
+and do not inherit speculative mappings from client releases.
 
 ## Search performance
 

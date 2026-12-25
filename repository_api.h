@@ -1,0 +1,249 @@
+// Included inside the server's private namespace, after the SQLite and HTTP helpers.
+namespace repository_api {
+struct Snapshot {
+    int id;
+    int content;
+    int build;
+};
+
+Snapshot snapshot(Database &db, const Request &request, const string &key) {
+    int id = number(request, key, -1, 10000000);
+    Statement row(db, "SELECT content,build FROM snapshots WHERE id=?");
+    row.bind(1, id);
+    if (!row.next()) {
+        throw BadRequest("Missing or invalid " + key);
+    }
+    return {id, row.integer(0), row.integer(1)};
+}
+
+json snapshots(Database &db, const Request &request) {
+    Where where;
+    for (string key : {"game", "source", "archive"}) {
+        where.values(request, key, key);
+    }
+    if (request.has_param("build")) {
+        where.match("build=?", to_string(number(request, "build", 0, 10000000)));
+    }
+    string sql = "SELECT id,build,package,game,source,archive,content FROM snapshots" +
+                 where.sql + " ORDER BY id";
+    Statement rows(db, sql.c_str());
+    where.apply(rows);
+    json result = json::array();
+    while (rows.next()) {
+        result.push_back({{"id", rows.integer(0)}, {"build", rows.integer(1)},
+                          {"package", rows.integer(2)}, {"game", rows.text(3)},
+                          {"source", rows.text(4)}, {"archive", rows.text(5)},
+                          {"content", rows.integer(6)}});
+    }
+    return result;
+}
+
+json summary(Statement &row) {
+    return {{"id", row.text(0)}, {"name", row.text(1)}, {"category", row.text(2)},
+            {"revision", row.integer(3)}};
+}
+
+json entries(Database &db, const Request &request, Snapshot snap) {
+    int limit = number(request, "limit", 50, 250);
+    int offset = number(request, "offset", 0, 2147483647);
+    string term = lower_ascii(request.get_param_value("q"));
+    if (term.size() > 512) {
+        throw BadRequest("Search term too long");
+    }
+    string field = choice(request, "field", {"name", "json", "gfxi", "all"});
+    string image = choice(request, "image", {"available", "unavailable", "none", "any"});
+    Where where;
+    where.match("m.content=?", to_string(snap.content));
+    where.values(request, "category", "r.category");
+    if (!image.empty()) {
+        if (image == "none") {
+            where.sql += " AND r.images='{}'";
+        } else {
+            where.sql += " AND r.images<>'{}'";
+            if (image != "any") {
+                where.sql += image == "available" ? " AND r.available=1" : " AND r.available=0";
+            }
+        }
+    }
+
+    if (!term.empty()) {
+        bool hash = term.size() == 16 && term.find_first_not_of("0123456789abcdef") == string::npos;
+        string predicate;
+        if (field != "gfxi") {
+            predicate = "instr(r.summary,?)";
+            where.args.push_back(term);
+            if (field != "name") {
+                predicate += " OR instr(lower(r.body),?)";
+                where.args.push_back(term);
+            }
+        }
+        if (field == "gfxi" || (hash && field != "name" && field != "json")) {
+            if (!hash) {
+                throw BadRequest("Expected a 16-digit GFXI hash");
+            }
+            if (!predicate.empty()) {
+                predicate += " OR ";
+            }
+            predicate += "EXISTS (SELECT 1 FROM json_each(r.images) img "
+                         "JOIN mappings g ON g.path=img.key WHERE g.build=? AND g.hash=?)";
+            where.args.push_back(to_string(snap.build));
+            where.args.push_back(upper_ascii(term));
+        }
+        where.sql += " AND (" + predicate + ")";
+    }
+
+    string sql = "SELECT r.guid,r.name,r.category,r.id,r.images FROM membership m "
+                 "JOIN revisions r ON r.id=m.revision" + where.sql + " ORDER BY m.guid";
+    Statement rows(db, sql.c_str());
+    where.apply(rows);
+    json results = json::array();
+    int total = 0;
+    while (rows.next()) {
+        if (total++ < offset || static_cast<int>(results.size()) >= limit) {
+            continue;
+        }
+        auto item = summary(rows);
+        item["images"] = json::parse(rows.text(4));
+        results.push_back(move(item));
+    }
+    return {{"results", results}, {"total", total}, {"limit", limit}, {"offset", offset}};
+}
+
+json detail(Database &db, Snapshot snap, const string &guid) {
+    Statement row(db, "SELECT r.guid,r.name,r.category,r.id,r.body,r.images,r.hashes "
+                      "FROM membership m JOIN revisions r ON r.id=m.revision "
+                      "WHERE m.content=? AND m.guid=?");
+    row.bind(1, snap.content);
+    row.bind(2, guid);
+    if (!row.next()) {
+        return nullptr;
+    }
+    auto result = summary(row);
+    result["snapshot"] = snap.id;
+    result["entry"] = json::parse(row.text(4));
+    result["images"] = json::parse(row.text(5));
+    result["mappings"] = json::array();
+    Statement maps(db, "SELECT hash,gfxi,archive FROM mappings WHERE build=? AND path=?");
+    for (auto it = result["images"].begin(); it != result["images"].end(); ++it) {
+        maps.bind(1, snap.build);
+        maps.bind(2, it.key());
+        while (maps.next()) {
+            result["mappings"].push_back({{"image", it.key()}, {"hash", maps.text(0)},
+                                          {"path", maps.text(1)}, {"archive", maps.text(2)}});
+        }
+        maps.reset();
+    }
+    result["resources"] = json::array();
+    Statement lookup(db, "SELECT hash,type,path FROM resources WHERE hash=? AND type<>'DEL'");
+    auto hashes = json::parse(row.text(6));
+    for (auto &key : hashes) {
+        lookup.bind(1, key.get<string>());
+        while (lookup.next()) {
+            result["resources"].push_back({{"hash", lookup.text(0)}, {"type", lookup.text(1)},
+                                           {"path", lookup.text(2)}});
+        }
+        lookup.reset();
+    }
+    return result;
+}
+
+json references(Database &db, const Request &request, Snapshot snap, const string &guid) {
+    Statement selected(db, "SELECT revision FROM membership WHERE content=? AND guid=?");
+    selected.bind(1, snap.content);
+    selected.bind(2, guid);
+    if (!selected.next()) {
+        return nullptr;
+    }
+
+    json result;
+    for (bool incoming : {false, true}) {
+        Where where;
+        where.match("m.content=?", to_string(snap.content));
+        if (incoming) {
+            where.match("f.target=?", guid);
+        } else {
+            where.match("f.revision=?", to_string(selected.integer(0)));
+        }
+        where.values(request, "category", "r.category");
+        where.match("instr(r.summary,?)", lower_ascii(request.get_param_value("q")));
+        string sql = "SELECT r.guid,r.name,r.category,r.id FROM refs f JOIN membership m ON ";
+        sql += incoming ? "m.revision=f.revision" : "m.guid=f.target";
+        sql += " JOIN revisions r ON r.id=m.revision" + where.sql + " ORDER BY r.name,m.guid";
+        Statement rows(db, sql.c_str());
+        where.apply(rows);
+        auto &items = result[incoming ? "incoming" : "outgoing"];
+        items = json::array();
+        while (rows.next()) {
+            items.push_back(summary(rows));
+        }
+    }
+    return result;
+}
+
+json history(Database &db, const Request &request, const string &guid) {
+    Where where;
+    where.match("m.guid=?", guid);
+    for (string key : {"game", "source", "archive"}) {
+        where.values(request, key, key);
+    }
+    string sql = "SELECT s.id,m.revision FROM membership m JOIN snapshots s "
+                 "ON s.content=m.content" + where.sql + " ORDER BY s.id";
+    Statement rows(db, sql.c_str());
+    where.apply(rows);
+    json result = json::array();
+    while (rows.next()) {
+        result.push_back({{"snapshot", rows.integer(0)}, {"revision", rows.integer(1)}});
+    }
+    return result;
+}
+
+void handle(const string &file, const Request &request, Response &response) {
+    if (request.params.size() > 300) {
+        throw BadRequest("Too many filters");
+    }
+    Database db(file);
+    sqlite3_progress_handler(db.handle.get(), 50000, [](void *p) -> int {
+        return static_cast<const Request *>(p)->is_connection_closed() ? 1 : 0;
+    }, const_cast<Request *>(&request));
+
+    json result;
+    if (request.path == "/api/repository/snapshots") {
+        result = snapshots(db, request);
+    } else if (request.path == "/api/repository/entries") {
+        result = entries(db, request, snapshot(db, request, "snapshot"));
+    } else if (request.path == "/api/repository/categories") {
+        auto snap = snapshot(db, request, "snapshot");
+        Statement rows(db, "SELECT category,count(*) FROM membership m JOIN revisions r "
+                           "ON r.id=m.revision WHERE content=? GROUP BY category");
+        rows.bind(1, snap.content);
+        result = json::object();
+        while (rows.next()) {
+            result[rows.text(0)] = rows.integer(1);
+        }
+    } else {
+        auto guid = lower_ascii(request.matches[1].str());
+        auto action = request.matches[2].str();
+        if (action == "history") {
+            result = history(db, request, guid);
+        } else if (action == "compare") {
+            auto before = detail(db, snapshot(db, request, "before"), guid);
+            auto after = detail(db, snapshot(db, request, "after"), guid);
+            if (!before.is_null() || !after.is_null()) {
+                result = {{"before", before}, {"after", after},
+                          {"changes", json::diff(
+                              before.is_null() ? json(nullptr) : before.at("entry"),
+                              after.is_null() ? json(nullptr) : after.at("entry"))}};
+            }
+        } else {
+            auto snap = snapshot(db, request, "snapshot");
+            result = action == "references" ? references(db, request, snap, guid)
+                                             : detail(db, snap, guid);
+        }
+    }
+    if (result.is_null()) {
+        reply(response, {{"error", "Entry not found"}}, 404);
+    } else {
+        reply(response, result);
+    }
+}
+} // namespace repository_api
