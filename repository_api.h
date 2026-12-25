@@ -36,16 +36,17 @@ struct Snapshot {
     int id;
     int content;
     int build;
+    string archive;
 };
 
 Snapshot snapshot(Database &db, const Request &request, const string &key) {
     int id = number(request, key, -1, 10000000);
-    Statement row(db, "SELECT content,build FROM snapshots WHERE id=?");
+    Statement row(db, "SELECT content,build,archive FROM snapshots WHERE id=?");
     row.bind(1, id);
     if (!row.next()) {
         throw BadRequest("Missing or invalid " + key);
     }
-    return {id, row.integer(0), row.integer(1)};
+    return {id, row.integer(0), row.integer(1), row.text(2)};
 }
 
 json snapshots(Database &db, const Request &request) {
@@ -90,6 +91,12 @@ json entry(Statement &row, const media::Snapshot &images) {
     return item;
 }
 
+// Select the archive per image, before filtering by hash. A different hash in
+// the selected archive also suppresses fallback matches for that image.
+const string preferred_mapping =
+    " AND (g.archive=? OR NOT EXISTS (SELECT 1 FROM mappings local "
+    "WHERE local.build=g.build AND local.path=g.path AND local.archive=?))";
+
 unique_ptr<Statement> entry_rows(Database &db, const Request &request, Snapshot snap,
                                  const string &image, bool full = false) {
     string term = lower_ascii(request.get_param_value("q"));
@@ -127,9 +134,12 @@ unique_ptr<Statement> entry_rows(Database &db, const Request &request, Snapshot 
                 predicate += " OR ";
             }
             predicate += "EXISTS (SELECT 1 FROM json_each(r.images) img "
-                         "JOIN mappings g ON g.path=img.key WHERE g.build=? AND g.hash=?)";
+                         "JOIN mappings g ON g.path=img.key WHERE g.build=? AND g.hash=?" +
+                         preferred_mapping + ")";
             where.args.push_back(to_string(snap.build));
             where.args.push_back(upper_ascii(term));
+            where.args.push_back(snap.archive);
+            where.args.push_back(snap.archive);
         }
         where.sql += " AND (" + predicate + ")";
     }
@@ -193,9 +203,14 @@ json detail(Database &db, Snapshot snap, const string &guid, const media::Snapsh
     result["entry"] = json::parse(row.text(4));
     result["images"] = images.resolve(row.text(5));
     result["mappings"] = json::array();
-    Statement maps(db, "SELECT hash,gfxi,archive FROM mappings WHERE build=? AND path=?");
+    const string sql = "SELECT g.hash,g.gfxi,min(g.archive) FROM mappings g "
+                       "WHERE g.build=? AND g.path=?" + preferred_mapping +
+                       " GROUP BY g.hash,g.gfxi ORDER BY g.hash,g.gfxi";
+    Statement maps(db, sql.c_str());
+    maps.bind(1, snap.build);
+    maps.bind(3, snap.archive);
+    maps.bind(4, snap.archive);
     for (auto it = result["images"].begin(); it != result["images"].end(); ++it) {
-        maps.bind(1, snap.build);
         maps.bind(2, it.key());
         while (maps.next()) {
             result["mappings"].push_back({{"image", it.key()}, {"hash", maps.text(0)},

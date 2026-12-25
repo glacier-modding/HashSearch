@@ -302,6 +302,46 @@ class RepositoryStatistics(Server):
         })
 
 
+class RepositoryMappings(Server):
+    @staticmethod
+    def make_fixture(directory):
+        repository_fixture(directory)
+        db = sqlite3.connect(directory / 'site.db')
+        try:
+            db.execute("UPDATE revisions SET images=? WHERE images!='{}'",
+                       (json.dumps({'images/demo.jpg': None, 'images/extra.jpg': None}),))
+            db.execute("INSERT INTO snapshots SELECT 2,content,build,package,game,source,'patch.rpkg' "
+                       "FROM snapshots WHERE id=0")
+            db.executemany("INSERT INTO mappings VALUES (?,?,?,?,?)", [
+                (0, 'images/demo.jpg', A, 'patch.rpkg', 'patch.pc_gfx'),
+                (0, 'images/demo.jpg', C, 'other.rpkg', 'test.pc_gfx'),
+                (0, 'images/extra.jpg', B, 'first.rpkg', 'extra.pc_gfx'),
+                (0, 'images/extra.jpg', B, 'second.rpkg', 'extra.pc_gfx'),
+                (0, 'images/extra.jpg', C, 'second.rpkg', 'different.pc_gfx'),
+                (1, 'images/extra.jpg', A, 'chunk0.rpkg', 'wrong-build.pc_gfx'),
+            ])
+            db.commit()
+        finally:
+            db.close()
+
+    def test_mapping_priority(self):
+        route = 'repository/entries/' + GUID
+        pair = self.query(route + '/compare', before=0, after=2)
+        for side, snapshot, key, archive in [('before', 0, C, 'chunk0.rpkg'),
+                                              ('after', 2, A, 'patch.rpkg')]:
+            maps = self.query(route, snapshot=snapshot)['mappings']
+            self.assertEqual(pair[side]['mappings'], maps)
+            self.assertEqual([(m['image'], m['hash'], m['archive']) for m in maps], [
+                ('images/demo.jpg', key, archive),
+                ('images/extra.jpg', B, 'first.rpkg'),
+                ('images/extra.jpg', C, 'second.rpkg'),
+            ])
+        for snap, key, total in [(0, A, 0), (2, A, 1), (0, B, 1)]:
+            args = dict(snapshot=snap, field='gfxi', q=key)
+            self.assertEqual(self.query('repository/entries', **args)['total'], total)
+            self.assertEqual(len(self.query('repository/export', format='json', **args)), total)
+
+
 class Repository(Server):
     make_fixture = staticmethod(repository_fixture)
 
