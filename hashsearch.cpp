@@ -269,6 +269,62 @@ string compact(string s) {
 }
 
 #include "media.h"
+
+string csv_quote(const string &value, bool protect = false) {
+    string field = "\"";
+    const auto first = value.find_first_not_of(" \t\n\r\f\v");
+    if (protect && first != string::npos && string_view("=+-@").find(value[first]) != string_view::npos) {
+        field += '\'';
+    }
+    for (char c : value) {
+        if (c == '"') field += '"';
+        field += c;
+    }
+    return field + '"';
+}
+
+// cpp-httplib invokes the provider after the route handler returns. Finalize the
+// cursor before releasing its connection and any SQLite filter state.
+struct ExportCursor {
+    shared_ptr<void> owner;
+    unique_ptr<Statement> rows;
+    bool first = true;
+};
+
+template <typename Encode>
+void stream_export(Response &response, const Request &request, const string &name,
+                   const string &header, shared_ptr<void> owner, unique_ptr<Statement> rows,
+                   Encode encode) {
+    const bool as_json = choice(request, "format", {"csv", "json"}) == "json";
+    auto cursor = make_shared<ExportCursor>(ExportCursor{move(owner), move(rows)});
+    response.set_header("Content-Disposition", "attachment; filename=" + name +
+                        (as_json ? ".json" : ".csv"));
+    response.set_chunked_content_provider(
+        as_json ? "application/json" : "text/csv; charset=utf-8",
+        [cursor, header, as_json, encode](size_t offset, httplib::DataSink &sink) {
+            try {
+                string chunk;
+                if (!offset) chunk = as_json ? "[" : header + "\r\n";
+                while (cursor->rows->next()) {
+                    auto record = encode(*cursor->rows, as_json);
+                    if (record.empty()) continue;
+                    if (as_json && !cursor->first) chunk += ",\n";
+                    cursor->first = false;
+                    chunk += record;
+                    if (!as_json) chunk += "\r\n";
+                    if (chunk.size() >= 65536) return sink.write(chunk.data(), chunk.size());
+                }
+                if (as_json) chunk += "]\n";
+                if (!chunk.empty() && !sink.write(chunk.data(), chunk.size())) return false;
+                sink.done();
+                return true;
+            } catch (const exception &error) {
+                cerr << "Export failed: " << error.what() << endl;
+                return false;
+            }
+        });
+}
+
 #include "repository_api.h"
 
 struct Query {
@@ -602,38 +658,16 @@ json tree_page(Query &query, const Request &request, int limit, int offset) {
             {"folders", folders}, {"results", files}, {"offset", offset}, {"limit", limit}};
 }
 
-void csv_export(Response &response, shared_ptr<Query> query) {
-    response.set_header("Content-Disposition", "attachment; filename=hitmandb.csv");
-    auto rows = shared_ptr<Statement>(query->select());
-    response.set_chunked_content_provider(
-        "text/csv; charset=utf-8", [query, rows](size_t offset, httplib::DataSink &sink) {
-            try {
-                string chunk = offset ? "" : "hash,type,path,packageSetId\r\n";
-                bool more = false;
-                while ((more = rows->next())) {
-                    chunk += rows->text(0) + "," + rows->text(1) + ",\"";
-                    for (char c : rows->text(2)) {
-                        if (c == '"') {
-                            chunk += '"';
-                        }
-                        chunk += c;
-                    }
-                    chunk += "\"," + rows->text(3) + "\r\n";
-                    if (chunk.size() >= 65536) {
-                        break;
-                    }
-                }
-                if (!chunk.empty() && !sink.write(chunk.data(), chunk.size())) {
-                    return false;
-                }
-                if (!more) {
-                    sink.done();
-                }
-                return true;
-            } catch (...) {
-                return false;
-            }
-        });
+void resource_export(Response &response, const Request &request, shared_ptr<Query> query) {
+    const auto &index = query->index;
+    stream_export(response, request, "hitmandb", "hash,type,path,packageSetId",
+                  query, query->select(), [&index](Statement &row, bool as_json) -> string {
+        if (as_json) {
+            return json{{"hash", row.text(0)}, {"type", row.text(1)}, {"path", row.text(2)},
+                        {"resourcePackageCount", index.members.at(row.integer(3)).size()}}.dump();
+        }
+        return row.text(0) + "," + row.text(1) + "," + csv_quote(row.text(2)) + "," + row.text(3);
+    });
 }
 
 void handle_resource(const string &file, const Index &index, const Request &request,
@@ -715,7 +749,7 @@ void handle_query(const string &file, const Index &index, const Request &request
     }
     auto query = make_shared<Query>(index, file, request);
     if (route == "export") {
-        csv_export(response, query);
+        resource_export(response, request, query);
         return;
     }
 
@@ -764,6 +798,9 @@ void register_routes(httplib::Server &server, const string &file, const Index &i
     auto repository = [&](const Request &request, Response &response) {
         repository_api::handle(file, request, response, *images.get());
     };
+    server.Get("/api/repository/export", [&](const Request &request, Response &response) {
+        repository_api::export_entries(file, request, response, images.get());
+    });
     server.Get(R"(/api/repository/(snapshots|entries|categories))", repository);
     server.Get(R"(/api/repository/entries/([a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})(?:/(references|history|compare))?)",
                repository);

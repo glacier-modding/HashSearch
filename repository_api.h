@@ -75,16 +75,28 @@ json summary(Statement &row) {
             {"revision", row.integer(3)}};
 }
 
-json entries(Database &db, const Request &request, Snapshot snap,
-             const media::Snapshot &images) {
-    int limit = number(request, "limit", 50, 250);
-    int offset = number(request, "offset", 0, 2147483647);
+string image_filter(const Request &request) {
+    return choice(request, "image", {"available", "unavailable", "none", "any"});
+}
+
+bool matches_image(Statement &row, const string &image, const media::Snapshot &images) {
+    if (image != "available" && image != "unavailable") return true;
+    return (images.available.count(row.integer(3)) != 0) == (image == "available");
+}
+
+json entry(Statement &row, const media::Snapshot &images) {
+    auto item = summary(row);
+    item["images"] = images.resolve(row.text(4));
+    return item;
+}
+
+unique_ptr<Statement> entry_rows(Database &db, const Request &request, Snapshot snap,
+                                 const string &image) {
     string term = lower_ascii(request.get_param_value("q"));
     if (term.size() > 512) {
         throw BadRequest("Search term too long");
     }
     string field = choice(request, "field", {"name", "json", "gfxi", "all"});
-    string image = choice(request, "image", {"available", "unavailable", "none", "any"});
     Where where;
     where.match("m.content=?", to_string(snap.content));
     where.values(request, "category", "r.category");
@@ -124,25 +136,40 @@ json entries(Database &db, const Request &request, Snapshot snap,
 
     string sql = "SELECT r.guid,r.name,r.category,r.id,r.images FROM membership m "
                  "JOIN revisions r ON r.id=m.revision" + where.sql + " ORDER BY m.guid";
-    Statement rows(db, sql.c_str());
-    where.apply(rows);
+    auto rows = make_unique<Statement>(db, sql.c_str());
+    where.apply(*rows);
+    return rows;
+}
+
+json entries(Database &db, const Request &request, Snapshot snap,
+             const media::Snapshot &images) {
+    int limit = number(request, "limit", 50, 250);
+    int offset = number(request, "offset", 0, 2147483647);
+    const auto image = image_filter(request);
+    auto rows = entry_rows(db, request, snap, image);
     json results = json::array();
     int total = 0;
-    while (rows.next()) {
-        if (image == "available" || image == "unavailable") {
-            bool available = images.available.count(rows.integer(3)) != 0;
-            if (available != (image == "available")) {
-                continue;
-            }
-        }
-        if (total++ < offset || static_cast<int>(results.size()) >= limit) {
-            continue;
-        }
-        auto item = summary(rows);
-        item["images"] = images.resolve(rows.text(4));
-        results.push_back(move(item));
+    while (rows->next()) {
+        if (!matches_image(*rows, image, images)) continue;
+        if (total++ < offset || static_cast<int>(results.size()) >= limit) continue;
+        results.push_back(entry(*rows, images));
     }
     return {{"results", results}, {"total", total}, {"limit", limit}, {"offset", offset}};
+}
+
+void export_entries(const string &file, const Request &request, Response &response,
+                    shared_ptr<const media::Snapshot> images) {
+    auto db = make_shared<Database>(file);
+    const auto snap = snapshot(*db, request, "snapshot");
+    const auto image = image_filter(request);
+    auto rows = entry_rows(*db, request, snap, image);
+    stream_export(response, request, "repository-" + to_string(snap.id), "GUID,Name,Category",
+                  db, move(rows), [images, image](Statement &row, bool as_json) -> string {
+        if (!matches_image(row, image, *images)) return {};
+        if (as_json) return entry(row, *images).dump();
+        return csv_quote(row.text(0), true) + "," + csv_quote(row.text(1), true) +
+               "," + csv_quote(row.text(2), true);
+    });
 }
 
 json detail(Database &db, Snapshot snap, const string &guid, const media::Snapshot &images) {

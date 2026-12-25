@@ -85,11 +85,22 @@ DEL is reserved for untyped patch deletions.
     GET /api/search?game=h3&version=3.300.0&location=Dartmoor&type=TEMP&known=no
     GET /api/compare?a=39&b=11&mode=add
     GET /api/export?game=h2&location=Miami&type=TEMP
+    GET /api/export?format=json&a=39&b=11&mode=add
+    GET /api/repository/export?snapshot=0&format=json
+    GET /api/repository/export?snapshot=0&image=available&format=csv
 
 Search and compare return total, offset, limit and results. Page size defaults
 to 50 and caps at 250. The offset is zero-based. The export endpoint streams
 all matching records, ignoring pagination. Use the same query including
 a, b and mode to export comparisons. The previous POST /search is retired.
+
+Both export routes accept `format=csv` (default) or `format=json` and stream a
+single attachment. Resource CSV columns are `hash,type,path,packageSetId`.
+Resource JSON is an array with `hash`, `type`, `path` and `resourcePackageCount`.
+Repository exports require `snapshot` and accept the same filters as
+`/api/repository/entries`. JSON contains the matching entry summaries including
+image URLs. CSV contains `GUID,Name,Category`. Empty results produce an empty
+JSON array or just the CSV header.
 
 - q matches hash.type or path with ASCII case-insensitive literal substrings.
   A 16-digit hex query is an exact hash lookup. Partial text searches can scan

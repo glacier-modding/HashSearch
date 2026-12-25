@@ -163,6 +163,21 @@ class Api(Server):
         for mode,h in [('add',C),('lost',A),('same',B),('del',A)]:
             self.assertEqual(self.query('compare',a=0,b=1,mode=mode)['results'][0]['hash'],h)
 
+    def test_resource_exports(self):
+        for filters in [dict(package=0), dict(q='not-present'), dict(q='foo%_'),
+                        *[dict(a=0, b=1, mode=m) for m in ('add', 'lost', 'same', 'del')]]:
+            route = 'compare' if 'mode' in filters else 'search'
+            rows = self.query(route, **filters)['results']
+            expected = [dict(hash=r['hash'], type=r['type'], path=r['path'],
+                             resourcePackageCount=len(r['resourcePackages'])) for r in rows]
+            self.assertEqual(self.query('export', format='json', offset=1, limit=1, **filters),
+                             expected)
+            code, text = self.get('/api/export?' + urlencode(dict(filters, format='csv')))
+            self.assertEqual(code, 200)
+            self.assertEqual([r['hash'] for r in csv.DictReader(io.StringIO(text))],
+                             [r['hash'] for r in rows])
+        self.assertEqual(self.get('/api/export?format=xml')[0], 400)
+
     def test_csv(self):
         status,body=self.get('/api/export?package=0')
         rows=list(csv.reader(io.StringIO(body)))
@@ -285,6 +300,21 @@ class RepositoryStatistics(Server):
 
 class Repository(Server):
     make_fixture = staticmethod(repository_fixture)
+
+    def test_repository_exports(self):
+        for filters in [dict(snapshot=0), dict(snapshot=1), dict(snapshot=0, image='available'),
+                        dict(snapshot=0, image='none'), dict(snapshot=0, field='gfxi', q=C),
+                        dict(snapshot=0, category='NPC'), dict(snapshot=0, q='no-match')]:
+            rows = self.query('repository/entries', **filters)['results']
+            self.assertEqual(self.query('repository/export', format='json', offset=1, limit=1,
+                                        **filters), rows)
+            code, text = self.get('/api/repository/export?' + urlencode(filters))
+            self.assertEqual(code, 200)
+            self.assertEqual(list(csv.reader(io.StringIO(text))),
+                             [['GUID', 'Name', 'Category']] +
+                             [[r['id'], r['name'], r['category']] for r in rows])
+        for args in ('', 'snapshot=99', 'snapshot=0&format=xml', 'snapshot=0&image=bad'):
+            self.assertEqual(self.get('/api/repository/export?' + args)[0], 400)
 
     def test_dynamic_archives(self):
         self.assertEqual(self.query('catalog')['dynamicCount'], 2)
