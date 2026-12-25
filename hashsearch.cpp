@@ -2,6 +2,15 @@
 #include <sqlite3.h>
 #include <nlohmann/json.hpp>
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <ctime>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <charconv>
 #include <cstdlib>
 #include <utility>
@@ -258,6 +267,7 @@ string compact(string s) {
     return s;
 }
 
+#include "media.h"
 #include "repository_api.h"
 
 struct Query {
@@ -749,20 +759,23 @@ void handle_query(const string &file, const Index &index, const Request &request
 }
 
 void register_routes(httplib::Server &server, const string &file, const Index &index,
-                     const string &catalog) {
+                     const media::Refresh &images) {
     auto repository = [&](const Request &request, Response &response) {
-        repository_api::handle(file, request, response);
+        repository_api::handle(file, request, response, *images.get());
     };
     server.Get(R"(/api/repository/(snapshots|entries|categories))", repository);
     server.Get(R"(/api/repository/entries/([a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})(?:/(references|history|compare))?)",
                repository);
 
     server.Get("/health", [&](const Request &, Response &response) {
-        reply(response, {{"status", "ok"}, {"schema", 3}, {"entries", index.total}});
+        auto state = images.get();
+        reply(response, {{"status", "ok"}, {"schema", 3}, {"entries", index.total},
+                         {"mediaPaths", state->urls.size()}, {"mediaLastRefresh", state->refreshed},
+                         {"mediaDirectories", state->directories}});
     });
 
     server.Get("/api/catalog", [&](const Request &, Response &response) {
-        response.set_content(catalog, "application/json");
+        response.set_content(images.get()->catalog, "application/json");
     });
     server.Get(R"(/api/(versions|builds|chunks|packages|locations|stats|targets|linked|releases))",
                [&](const Request &request, Response &response) {
@@ -782,7 +795,7 @@ void register_routes(httplib::Server &server, const string &file, const Index &i
 int main_server(const string &file, const string &host, int port) {
     Database db(file);
     Index index(db);
-    const auto catalog = index.catalog.dump();
+    media::Refresh images(db, index.catalog);
 
     httplib::Server server;
     server.new_task_queue = [] { return new httplib::ThreadPool(4, 4, 64); };
@@ -798,7 +811,7 @@ int main_server(const string &file, const string &host, int port) {
         }
     });
 
-    register_routes(server, file, index, catalog);
+    register_routes(server, file, index, images);
 
     cout << "HashSearch http://" << host << ":" << port << "/health (" << index.total << " entries)"
          << endl;

@@ -3,9 +3,11 @@ import concurrent.futures
 import csv
 import http.client
 import io
+import os
 import json
 from pathlib import Path
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -45,6 +47,10 @@ def fixture(tmp):
 class Server(unittest.TestCase):
     make_fixture = staticmethod(fixture)
 
+    @staticmethod
+    def environment(directory):
+        return dict(os.environ, HASHSEARCH_MEDIA_REFRESH_SECONDS='0')
+
     @classmethod
     def setUpClass(cls):
         tmp = tempfile.TemporaryDirectory()
@@ -54,7 +60,8 @@ class Server(unittest.TestCase):
         with socket.socket() as sock:
             sock.bind(('127.0.0.1',0))
             cls.port=sock.getsockname()[1]
-        proc=subprocess.Popen([str(EXE),str(directory/'site.db'),'127.0.0.1',str(cls.port)])
+        proc=subprocess.Popen([str(EXE),str(directory/'site.db'),'127.0.0.1',str(cls.port)],
+                              env=cls.environment(directory))
         cls.addClassCleanup(proc.wait)
         cls.addClassCleanup(proc.terminate)
         for _ in range(100):
@@ -208,6 +215,49 @@ def repository_fixture(tmp):
     ])
     save('media', {'hitman3/demo.jpg': 'img/hitman3/demo.jpg'})
     build(tmp, tmp / 'site.db', tmp, tmp / 'media.json')
+
+
+class MediaRefresh(Server):
+    @staticmethod
+    def make_fixture(directory):
+        repository_fixture(directory)
+        db = sqlite3.connect(directory / 'site.db')
+        try:
+            images = {'images/actors/new photo.jpg': None,
+                      'images/unlockables/old.jpg': 'https://media.hitmaps.com/img/hitman3/unlockables/old.jpg'}
+            db.execute("UPDATE revisions SET images=?,available=0 WHERE images!='{}'", (json.dumps(images),))
+            db.commit()
+        finally:
+            db.close()
+
+    @staticmethod
+    def environment(directory):
+        # Only the actors listing succeeds. No external network is needed.
+        data = '[{"fullPath":"img/hitman3/actors/New Photo.jpg"}]'
+        if os.name == 'nt':
+            stub = directory / 'curl.cmd'
+            stub.write_text('@echo off\necho ' + data + '\n')
+        else:
+            stub = directory / 'curl'
+            stub.write_text("#!/bin/sh\necho '" + data + "'\n")
+            stub.chmod(0o755)
+        return dict(os.environ, PATH=str(directory), HASHSEARCH_MEDIA_REFRESH_SECONDS='60')
+
+    def test_partial_refresh(self):
+        for _ in range(100):
+            health = json.loads(self.get('/health')[1])
+            if health['mediaLastRefresh']:
+                break
+            time.sleep(.05)
+        self.assertEqual(health['mediaDirectories'], 1)
+        self.assertTrue(self.query('catalog')['repositoryMediaIndexed'])
+        route = 'repository/entries'
+        row, = self.query(route, snapshot=0, image='available')['results']
+        self.assertEqual(row['images']['images/actors/new photo.jpg'],
+                         'https://media.hitmaps.com/img/hitman3/actors/New%20Photo.jpg')
+        self.assertTrue(row['images']['images/unlockables/old.jpg'].endswith('/old.jpg'))
+        self.assertEqual(self.query(route + '/' + GUID, snapshot=0)['images'], row['images'])
+        self.assertEqual(self.query(route, snapshot=0, image='unavailable')['total'], 0)
 
 
 class Repository(Server):

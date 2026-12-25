@@ -43,7 +43,8 @@ json summary(Statement &row) {
             {"revision", row.integer(3)}};
 }
 
-json entries(Database &db, const Request &request, Snapshot snap) {
+json entries(Database &db, const Request &request, Snapshot snap,
+             const media::Snapshot &images) {
     int limit = number(request, "limit", 50, 250);
     int offset = number(request, "offset", 0, 2147483647);
     string term = lower_ascii(request.get_param_value("q"));
@@ -60,9 +61,6 @@ json entries(Database &db, const Request &request, Snapshot snap) {
             where.sql += " AND r.images='{}'";
         } else {
             where.sql += " AND r.images<>'{}'";
-            if (image != "any") {
-                where.sql += image == "available" ? " AND r.available=1" : " AND r.available=0";
-            }
         }
     }
 
@@ -99,17 +97,23 @@ json entries(Database &db, const Request &request, Snapshot snap) {
     json results = json::array();
     int total = 0;
     while (rows.next()) {
+        if (image == "available" || image == "unavailable") {
+            bool available = images.available.count(rows.integer(3)) != 0;
+            if (available != (image == "available")) {
+                continue;
+            }
+        }
         if (total++ < offset || static_cast<int>(results.size()) >= limit) {
             continue;
         }
         auto item = summary(rows);
-        item["images"] = json::parse(rows.text(4));
+        item["images"] = images.resolve(rows.text(4));
         results.push_back(move(item));
     }
     return {{"results", results}, {"total", total}, {"limit", limit}, {"offset", offset}};
 }
 
-json detail(Database &db, Snapshot snap, const string &guid) {
+json detail(Database &db, Snapshot snap, const string &guid, const media::Snapshot &images) {
     Statement row(db, "SELECT r.guid,r.name,r.category,r.id,r.body,r.images,r.hashes "
                       "FROM membership m JOIN revisions r ON r.id=m.revision "
                       "WHERE m.content=? AND m.guid=?");
@@ -121,7 +125,7 @@ json detail(Database &db, Snapshot snap, const string &guid) {
     auto result = summary(row);
     result["snapshot"] = snap.id;
     result["entry"] = json::parse(row.text(4));
-    result["images"] = json::parse(row.text(5));
+    result["images"] = images.resolve(row.text(5));
     result["mappings"] = json::array();
     Statement maps(db, "SELECT hash,gfxi,archive FROM mappings WHERE build=? AND path=?");
     for (auto it = result["images"].begin(); it != result["images"].end(); ++it) {
@@ -197,7 +201,8 @@ json history(Database &db, const Request &request, const string &guid) {
     return result;
 }
 
-void handle(const string &file, const Request &request, Response &response) {
+void handle(const string &file, const Request &request, Response &response,
+            const media::Snapshot &images) {
     if (request.params.size() > 300) {
         throw BadRequest("Too many filters");
     }
@@ -210,7 +215,7 @@ void handle(const string &file, const Request &request, Response &response) {
     if (request.path == "/api/repository/snapshots") {
         result = snapshots(db, request);
     } else if (request.path == "/api/repository/entries") {
-        result = entries(db, request, snapshot(db, request, "snapshot"));
+        result = entries(db, request, snapshot(db, request, "snapshot"), images);
     } else if (request.path == "/api/repository/categories") {
         auto snap = snapshot(db, request, "snapshot");
         Statement rows(db, "SELECT category,count(*) FROM membership m JOIN revisions r "
@@ -226,8 +231,8 @@ void handle(const string &file, const Request &request, Response &response) {
         if (action == "history") {
             result = history(db, request, guid);
         } else if (action == "compare") {
-            auto before = detail(db, snapshot(db, request, "before"), guid);
-            auto after = detail(db, snapshot(db, request, "after"), guid);
+            auto before = detail(db, snapshot(db, request, "before"), guid, images);
+            auto after = detail(db, snapshot(db, request, "after"), guid, images);
             if (!before.is_null() || !after.is_null()) {
                 result = {{"before", before}, {"after", after},
                           {"changes", json::diff(
@@ -237,7 +242,7 @@ void handle(const string &file, const Request &request, Response &response) {
         } else {
             auto snap = snapshot(db, request, "snapshot");
             result = action == "references" ? references(db, request, snap, guid)
-                                             : detail(db, snap, guid);
+                                             : detail(db, snap, guid, images);
         }
     }
     if (result.is_null()) {

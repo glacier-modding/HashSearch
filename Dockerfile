@@ -2,7 +2,7 @@ FROM ubuntu:24.04 AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates cmake g++ make python3 && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY CMakeLists.txt hashsearch.cpp repository_api.h build_database.py dynamic.py repository.py ./
+COPY CMakeLists.txt hashsearch.cpp media.h repository_api.h build_database.py dynamic.py repository.py ./
 COPY tests/ tests/
 RUN cmake -S . -B /build -DCMAKE_BUILD_TYPE=Release \
     && cmake --build /build --parallel 2 \

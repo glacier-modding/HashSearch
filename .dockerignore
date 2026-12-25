@@ -8,6 +8,7 @@
 !site.db
 
 !repository_api.h
+!media.h
 !dynamic.py
 !repository.py
 !tests/**

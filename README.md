@@ -23,14 +23,29 @@ The generator checks archive totals and SQLite integrity before replacing
 the output. Stop a running local instance before replacing its database.
 Keep the generated database out of Git.
 
-### Optional HITMAPS index
+### HITMAPS image refresh
 
-Run `python index_media.py media.json` and pass `--media media.json` to the builder
-to include HITMAPS URLs. CI does this before building SQLite. The helper requests
-directory listings for the preview's HITMAN 2 and 3 image folders. It stores filenames
-only and logs unavailable directories. Missing listings can reduce coverage. Without
-a listing, REPO image paths and ORES mappings remain available. No HTTP request
-is needed to serve a repository query.
+HashSearch serves the bundled URLs immediately and refreshes the HITMAN 2 and
+HITMAN 3 directory listings in the background at startup and every six hours.
+It fetches filenames using curl, without downloading images or writing to SQLite.
+Keep curl and CA certificates available at runtime. The Docker image includes both.
+
+Set `HASHSEARCH_MEDIA_REFRESH_SECONDS` to override the interval (minimum 60 seconds).
+Set it to `0` to run offline with only bundled URLs. A cycle with no successful
+listings or no matching paths retries within five minutes. Failed or empty
+directories keep their previous entries. Successful directory listings replace
+older entries. HITMAN 3 takes priority for a path present in both games.
+
+The refresh is in memory. Each request sees one consistent index, including
+image filters, result counts, details and comparisons. On restart the server
+starts again with the bundled URLs. To seed them, run
+`python index_media.py media.json` and pass `--media media.json` to the builder.
+CI performs this step. An empty seed does not prevent runtime indexing.
+
+Check `/health` for `mediaPaths` (matched image paths), `mediaDirectories`
+(nonempty directories in the last successful cycle) and `mediaLastRefresh`
+(Unix seconds, zero before the first successful cycle). Reload an open
+HitmanDB tab to pick up a new catalog and thumbnails.
 
 ## Build from source
 
@@ -130,7 +145,7 @@ with additional rules for earlier builds and thumbnails.
 `image=any` requires an image path, `none` selects entries without one,
 `available` requires an indexed URL and `unavailable` requires paths with
 no indexed URL. Check `repositoryMediaIndexed` in the catalog first.
-URLs reflect the build-time index, not a live availability check.
+URLs reflect the latest indexed filenames. The API does not request individual images.
 Mappings are scoped to the selected build. Dynamic archives have no ORES files
 and do not inherit speculative mappings from client releases.
 
