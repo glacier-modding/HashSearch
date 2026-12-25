@@ -97,7 +97,11 @@ a, b and mode to export comparisons. The previous POST /search is retired.
 
 Both export routes accept `format=csv` (default) or `format=json` and stream a
 single attachment. Resource CSV columns are `hash,type,path,packageSetId`.
-Resource JSON is an array with `hash`, `type`, `path` and `resourcePackageCount`.
+Resource JSON defaults to `view=summary`, an array with `hash`, `type`, `path` and `resourcePackageCount`.
+Use `format=json&view=full` on `/api/export` to stream the same resource objects
+as search or comparison results, including `markedDynamic`, `packageSetId` and
+`resourcePackages`. For example, `/api/export?format=json&view=full&type=TEMP`.
+
 Repository exports require `snapshot` and accept the same filters as
 `/api/repository/entries`. JSON defaults to `view=summary` with entry summaries
 and image URLs. Use `format=json&view=full` for an array of original entry objects

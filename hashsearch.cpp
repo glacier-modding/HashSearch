@@ -660,8 +660,13 @@ json tree_page(Query &query, const Request &request, int limit, int offset) {
 
 void resource_export(Response &response, const Request &request, shared_ptr<Query> query) {
     const auto &index = query->index;
-    stream_export(response, request, "hitmandb", "hash,type,path,packageSetId",
-                  query, query->select(), [&index](Statement &row, bool as_json) -> string {
+    const bool full = choice(request, "view", {"summary", "full"}) == "full";
+    if (full && request.get_param_value("format") != "json") {
+        throw BadRequest("Full resources require format=json");
+    }
+    stream_export(response, request, full ? "hitmandb-full" : "hitmandb", "hash,type,path,packageSetId",
+                  query, query->select(), [&index, full](Statement &row, bool as_json) -> string {
+        if (full) return resource(index, row).dump();
         if (as_json) {
             return json{{"hash", row.text(0)}, {"type", row.text(1)}, {"path", row.text(2)},
                         {"resourcePackageCount", index.members.at(row.integer(3)).size()}}.dump();

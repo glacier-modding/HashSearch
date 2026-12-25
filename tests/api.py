@@ -172,11 +172,15 @@ class Api(Server):
                              resourcePackageCount=len(r['resourcePackages'])) for r in rows]
             self.assertEqual(self.query('export', format='json', offset=1, limit=1, **filters),
                              expected)
+            self.assertEqual(self.query('export', format='json', view='summary', **filters), expected)
+            self.assertEqual(self.query('export', format='json', view='full', offset=1, limit=1,
+                                        **filters), rows)
             code, text = self.get('/api/export?' + urlencode(dict(filters, format='csv')))
             self.assertEqual(code, 200)
             self.assertEqual([r['hash'] for r in csv.DictReader(io.StringIO(text))],
                              [r['hash'] for r in rows])
-        self.assertEqual(self.get('/api/export?format=xml')[0], 400)
+        for args in ('format=xml', 'view=full', 'format=csv&view=full', 'format=json&view=bad'):
+            self.assertEqual(self.get('/api/export?' + args)[0], 400)
 
     def test_csv(self):
         status,body=self.get('/api/export?package=0')
@@ -322,6 +326,11 @@ class Repository(Server):
                      'snapshot=0&view=full', 'snapshot=0&view=full&format=csv',
                      'snapshot=0&view=invalid&format=json'):
             self.assertEqual(self.get('/api/repository/export?' + args)[0], 400)
+
+    def test_dynamic_resource_export(self):
+        rows = self.query(kind='dynamic')['results']
+        self.assertTrue(rows)
+        self.assertEqual(self.query('export', format='json', view='full', kind='dynamic'), rows)
 
     def test_dynamic_archives(self):
         self.assertEqual(self.query('catalog')['dynamicCount'], 2)
