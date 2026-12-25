@@ -87,6 +87,7 @@ DEL is reserved for untyped patch deletions.
     GET /api/export?game=h2&location=Miami&type=TEMP
     GET /api/export?format=json&a=39&b=11&mode=add
     GET /api/repository/export?snapshot=0&format=json
+    GET /api/repository/export?snapshot=0&format=json&view=full
     GET /api/repository/export?snapshot=0&image=available&format=csv
 
 Search and compare return total, offset, limit and results. Page size defaults
@@ -98,8 +99,10 @@ Both export routes accept `format=csv` (default) or `format=json` and stream a
 single attachment. Resource CSV columns are `hash,type,path,packageSetId`.
 Resource JSON is an array with `hash`, `type`, `path` and `resourcePackageCount`.
 Repository exports require `snapshot` and accept the same filters as
-`/api/repository/entries`. JSON contains the matching entry summaries including
-image URLs. CSV contains `GUID,Name,Category`. Empty results produce an empty
+`/api/repository/entries`. JSON defaults to `view=summary` with entry summaries
+and image URLs. Use `format=json&view=full` for an array of original entry objects
+including `ID_` and nested properties, without the API summary or image mappings.
+CSV supports summaries only and contains `GUID,Name,Category`. Empty results produce an empty
 JSON array or just the CSV header.
 
 - q matches hash.type or path with ASCII case-insensitive literal substrings.

@@ -91,7 +91,7 @@ json entry(Statement &row, const media::Snapshot &images) {
 }
 
 unique_ptr<Statement> entry_rows(Database &db, const Request &request, Snapshot snap,
-                                 const string &image) {
+                                 const string &image, bool full = false) {
     string term = lower_ascii(request.get_param_value("q"));
     if (term.size() > 512) {
         throw BadRequest("Search term too long");
@@ -134,8 +134,9 @@ unique_ptr<Statement> entry_rows(Database &db, const Request &request, Snapshot 
         where.sql += " AND (" + predicate + ")";
     }
 
-    string sql = "SELECT r.guid,r.name,r.category,r.id,r.images FROM membership m "
-                 "JOIN revisions r ON r.id=m.revision" + where.sql + " ORDER BY m.guid";
+    string sql = "SELECT r.guid,r.name,r.category,r.id,";
+    sql += full ? "r.body" : "r.images";
+    sql += " FROM membership m JOIN revisions r ON r.id=m.revision" + where.sql + " ORDER BY m.guid";
     auto rows = make_unique<Statement>(db, sql.c_str());
     where.apply(*rows);
     return rows;
@@ -162,10 +163,16 @@ void export_entries(const string &file, const Request &request, Response &respon
     auto db = make_shared<Database>(file);
     const auto snap = snapshot(*db, request, "snapshot");
     const auto image = image_filter(request);
-    auto rows = entry_rows(*db, request, snap, image);
-    stream_export(response, request, "repository-" + to_string(snap.id), "GUID,Name,Category",
-                  db, move(rows), [images, image](Statement &row, bool as_json) -> string {
+    const bool full = choice(request, "view", {"summary", "full"}) == "full";
+    if (full && request.get_param_value("format") != "json") {
+        throw BadRequest("Full entries require format=json");
+    }
+    auto rows = entry_rows(*db, request, snap, image, full);
+    const auto filename = "repository-" + to_string(snap.id) + (full ? "-full" : "");
+    stream_export(response, request, filename, "GUID,Name,Category",
+                  db, move(rows), [images, image, full](Statement &row, bool as_json) -> string {
         if (!matches_image(row, image, *images)) return {};
+        if (full) return row.text(4);
         if (as_json) return entry(row, *images).dump();
         return csv_quote(row.text(0), true) + "," + csv_quote(row.text(1), true) +
                "," + csv_quote(row.text(2), true);

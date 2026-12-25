@@ -308,12 +308,19 @@ class Repository(Server):
             rows = self.query('repository/entries', **filters)['results']
             self.assertEqual(self.query('repository/export', format='json', offset=1, limit=1,
                                         **filters), rows)
+            full = self.query('repository/export', format='json', view='full',
+                              offset=1, limit=1, **filters)
+            expected = [self.query('repository/entries/' + row['id'],
+                                   snapshot=filters['snapshot'])['entry'] for row in rows]
+            self.assertEqual(full, expected)
             code, text = self.get('/api/repository/export?' + urlencode(filters))
             self.assertEqual(code, 200)
             self.assertEqual(list(csv.reader(io.StringIO(text))),
                              [['GUID', 'Name', 'Category']] +
                              [[r['id'], r['name'], r['category']] for r in rows])
-        for args in ('', 'snapshot=99', 'snapshot=0&format=xml', 'snapshot=0&image=bad'):
+        for args in ('', 'snapshot=99', 'snapshot=0&format=xml', 'snapshot=0&image=bad',
+                     'snapshot=0&view=full', 'snapshot=0&view=full&format=csv',
+                     'snapshot=0&view=invalid&format=json'):
             self.assertEqual(self.get('/api/repository/export?' + args)[0], 400)
 
     def test_dynamic_archives(self):
