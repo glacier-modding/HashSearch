@@ -315,7 +315,7 @@ class RepositoryMappings(Server):
             for patch in (1, 2, 3, 4, 10, 11):
                 db.execute("INSERT INTO snapshots SELECT ?,content,build,package,game,source,? "
                            "FROM snapshots WHERE id=0", (patch + 10, f'chunk0patch{patch}.rpkg'))
-            db.executemany("INSERT INTO mappings VALUES (?,?,?,?,?)", [
+            db.executemany("INSERT INTO mappings(build,path,hash,archive,gfxi) VALUES (?,?,?,?,?)", [
                 (0, 'images/demo.jpg', A, 'chunk0patch5.rpkg', 'patch.pc_gfx'),
                 (0, 'images/demo.jpg', B, 'chunk0patch2.rpkg', 'second.pc_gfx'),
                 (0, 'images/demo.jpg', A, 'chunk0patch3.rpkg', 'third.pc_gfx'),
@@ -340,6 +340,8 @@ class RepositoryMappings(Server):
             mappings = self.query(route, snapshot=snap)['mappings']
             demo = [m['archive'] for m in mappings if m['image'] == 'images/demo.jpg']
             self.assertEqual(demo, [expected])
+            if snap == 11:
+                self.assertEqual(mappings[0]['oresHash'], B)
             extra = {m['archive'] for m in mappings if m['image'] == 'images/extra.jpg'}
             self.assertEqual(extra, {'first.rpkg' if snap < 20 else 'chunk0patch10.rpkg'})
         for snap, count in [(11, 0), (12, 0), (14, 1)]:
@@ -354,6 +356,7 @@ class RepositoryMappings(Server):
                                               ('after', 2, A, 'chunk0patch5.rpkg')]:
             maps = self.query(route, snapshot=snapshot)['mappings']
             self.assertEqual(pair[side]['mappings'], maps)
+            self.assertNotIn('oresHash', maps[-1])
             self.assertEqual([(m['image'], m['hash'], m['archive']) for m in maps], [
                 ('images/demo.jpg', key, archive),
                 ('images/extra.jpg', B, 'first.rpkg'),
@@ -414,6 +417,8 @@ class Repository(Server):
         self.assertEqual(self.query(route, snapshot=1, field='gfxi', q=C)['total'], 0)
         detail = self.query(route + '/' + GUID.upper(), snapshot=0)
         self.assertEqual(detail['mappings'][0]['path'], 'test.pc_gfx')
+        self.assertEqual(detail['mappings'][0]['oresHash'], B)
+        self.assertEqual(detail['mappings'][0]['hash'], C)
         self.assertEqual(detail['entry']['ID_'], GUID)
         self.assertEqual(self.get('/api/' + route + '?snapshot=99')[0], 400)
         self.assertEqual(self.get('/api/' + route + '/' + OTHER + '?snapshot=1')[0], 404)

@@ -175,8 +175,8 @@ struct Index {
 
     explicit Index(Database &db) {
         Statement version(db, "PRAGMA user_version");
-        if (!version.next() || version.integer(0) != 3) {
-            throw runtime_error("Expected HitmanDB site schema 3");
+        if (!version.next() || version.integer(0) != 4) {
+            throw runtime_error("Expected HitmanDB site schema 4");
         }
 
         Statement info(db, "SELECT name,value FROM catalog");
@@ -812,7 +812,7 @@ void register_routes(httplib::Server &server, const string &file, const Index &i
 
     server.Get("/health", [&](const Request &, Response &response) {
         auto state = images.get();
-        reply(response, {{"status", "ok"}, {"schema", 3}, {"entries", index.total},
+        reply(response, {{"status", "ok"}, {"schema", 4}, {"entries", index.total},
                          {"mediaPaths", state->urls.size()}, {"mediaLastRefresh", state->refreshed},
                          {"mediaDirectories", state->directories}});
     });

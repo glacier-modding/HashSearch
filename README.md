@@ -61,7 +61,7 @@ build/_deps/. The runtime container needs no dependency downloads.
     ./build/hashsearch site.db 127.0.0.1 8047
 
 On Visual Studio generators the executable is build/Release/hashsearch.exe.
-The service expects site schema 3. A legacy text list or the previous
+The service expects site schema 4. A legacy text list or the previous
 compatibility database does not contain the required archive relationships.
 
 ## HTTP API
@@ -129,7 +129,7 @@ JSON array or just the CSV header.
 
 ## Dynamic archives
 
-Schema 3 requires rebuilding the database. The catalog appends dynamic records
+Rebuild the database for schema 4 to include source ORES hashes. The catalog appends dynamic records
 after regular builds and packages. `dynamicBuildStart` and `dynamicPackageStart`
 give the first appended indexes. Dynamic builds include `dynamicBuildId`,
 `serverVersion`, `storefront: "dynamic"` and global `resourcePackages` IDs.
@@ -162,6 +162,8 @@ of the same archive in descending numeric order, then the base RPKG. It skips
 newer patches of that archive. If none match, it checks other archive families
 in the same build in filename order. The first matching archive supplies all
 distinct mappings for that path. The `archive` field identifies the ORES source.
+The optional `oresHash` identifies the exact ORES resource in that archive.
+If absent, use the archive and build to browse ORES resources.
 Entry details, comparisons, GFXI searches and filtered exports use this order.
 
 Category priority follows [GlacierKit](https://github.com/atampy25/glacierkit/blob/main/src-tauri/src/event_handling/repository_patch.rs)

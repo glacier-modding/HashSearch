@@ -245,7 +245,7 @@ json detail(Database &db, Snapshot snap, const string &guid, const media::Snapsh
     result["entry"] = json::parse(row.text(4));
     result["images"] = images.resolve(row.text(5));
     result["mappings"] = json::array();
-    const string sql = "SELECT g.hash,g.gfxi,g.archive FROM mappings g "
+    const string sql = "SELECT g.hash,g.gfxi,g.archive,coalesce(g.ores_hash,'') FROM mappings g "
                        "WHERE g.build=? AND g.path=?" + preferred_mapping +
                        " ORDER BY g.hash,g.gfxi";
     Statement maps(db, sql.c_str());
@@ -255,8 +255,11 @@ json detail(Database &db, Snapshot snap, const string &guid, const media::Snapsh
     for (auto it = result["images"].begin(); it != result["images"].end(); ++it) {
         maps.bind(2, it.key());
         while (maps.next()) {
-            result["mappings"].push_back({{"image", it.key()}, {"hash", maps.text(0)},
-                                          {"path", maps.text(1)}, {"archive", maps.text(2)}});
+            json mapping = {{"image", it.key()}, {"hash", maps.text(0)},
+                            {"path", maps.text(1)}, {"archive", maps.text(2)}};
+            const auto source = maps.text(3);
+            if (!source.empty()) mapping["oresHash"] = source;
+            result["mappings"].push_back(move(mapping));
         }
         maps.reset();
     }

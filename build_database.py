@@ -120,7 +120,7 @@ def prepare_scopes(catalog):
 
 def create_schema(db):
     db.executescript("""
-        PRAGMA user_version=3;
+        PRAGMA user_version=4;
         PRAGMA page_size=8192;
         PRAGMA journal_mode=OFF;
         PRAGMA synchronous=OFF;

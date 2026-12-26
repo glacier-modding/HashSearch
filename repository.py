@@ -90,7 +90,7 @@ def schema(db):
                                 PRIMARY KEY(content,guid)) WITHOUT ROWID;
         CREATE TABLE refs(revision INTEGER, target TEXT,
                           PRIMARY KEY(revision,target)) WITHOUT ROWID;
-        CREATE TABLE mappings(build INTEGER, path TEXT, hash TEXT, archive TEXT, gfxi TEXT,
+        CREATE TABLE mappings(build INTEGER, path TEXT, hash TEXT, archive TEXT, gfxi TEXT, ores_hash TEXT,
                               PRIMARY KEY(build,path,hash,archive)) WITHOUT ROWID;
     """)
 
@@ -144,6 +144,19 @@ def import_snapshots(db, catalog, snapshots):
 def import_images(db, root, catalog):
     groups = read(root, 'ores_sets')
     ores = read(root, 'ores')
+    packages = {
+        key: set(json.loads(members))
+        for key, members in db.execute(
+            "SELECT hash,members FROM resources JOIN package_sets ON sid=id WHERE type='ORES'"
+        )
+    }
+    # Only link sources that Explorer can resolve within the same package.
+    origins = []
+    for row in ores:
+        key = row.get('hash')
+        members = packages.get(key, ())
+        origins.append([(build, archive(catalog, package), key if package in members else None)
+                        for build, package in sources(row, catalog)])
     paths = dict(db.execute("SELECT hash,path FROM resources WHERE type='GFXI'"))
 
     def records():
@@ -155,10 +168,15 @@ def import_images(db, root, catalog):
                 if '00' + digest[2:16] == key:
                     gfxi = candidate
             for index in checked(groups, group):
-                for build, package in sources(checked(ores, index), catalog):
-                    yield build, path, key, archive(catalog, package), gfxi
+                for build, name, ores_hash in checked(origins, index):
+                    yield build, path, key, name, gfxi, ores_hash
 
-    db.executemany('INSERT OR IGNORE INTO mappings VALUES (?,?,?,?,?)', records())
+    # A conflicting source must not turn into an arbitrary direct link.
+    db.executemany('''
+        INSERT INTO mappings VALUES (?,?,?,?,?,?)
+        ON CONFLICT(build,path,hash,archive) DO UPDATE SET ores_hash=NULL
+        WHERE mappings.ores_hash IS NOT excluded.ores_hash
+    ''', records())
 
 
 def media_index(file):
