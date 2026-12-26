@@ -310,10 +310,18 @@ class RepositoryMappings(Server):
         try:
             db.execute("UPDATE revisions SET images=? WHERE images!='{}'",
                        (json.dumps({'images/demo.jpg': None, 'images/extra.jpg': None}),))
-            db.execute("INSERT INTO snapshots SELECT 2,content,build,package,game,source,'patch.rpkg' "
+            db.execute("INSERT INTO snapshots SELECT 2,content,build,package,game,source,'chunk0patch5.rpkg' "
                        "FROM snapshots WHERE id=0")
+            for patch in (1, 2, 3, 4, 10, 11):
+                db.execute("INSERT INTO snapshots SELECT ?,content,build,package,game,source,? "
+                           "FROM snapshots WHERE id=0", (patch + 10, f'chunk0patch{patch}.rpkg'))
             db.executemany("INSERT INTO mappings VALUES (?,?,?,?,?)", [
-                (0, 'images/demo.jpg', A, 'patch.rpkg', 'patch.pc_gfx'),
+                (0, 'images/demo.jpg', A, 'chunk0patch5.rpkg', 'patch.pc_gfx'),
+                (0, 'images/demo.jpg', B, 'chunk0patch2.rpkg', 'second.pc_gfx'),
+                (0, 'images/demo.jpg', A, 'chunk0patch3.rpkg', 'third.pc_gfx'),
+                (0, 'images/demo.jpg', B, 'chunk0patch10.rpkg', 'tenth.pc_gfx'),
+                (0, 'images/extra.jpg', A, 'chunk0patch10.rpkg', 'future.pc_gfx'),
+                (0, 'images/extra.jpg', C, 'first.rpkg', 'distinct.pc_gfx'),
                 (0, 'images/demo.jpg', C, 'other.rpkg', 'test.pc_gfx'),
                 (0, 'images/extra.jpg', B, 'first.rpkg', 'extra.pc_gfx'),
                 (0, 'images/extra.jpg', B, 'second.rpkg', 'extra.pc_gfx'),
@@ -324,17 +332,32 @@ class RepositoryMappings(Server):
         finally:
             db.close()
 
+    def test_patch_order(self):
+        route = 'repository/entries/' + GUID
+        for snap, expected in [(11, 'chunk0.rpkg'), (12, 'chunk0patch2.rpkg'),
+                               (13, 'chunk0patch3.rpkg'), (14, 'chunk0patch3.rpkg'),
+                               (20, 'chunk0patch10.rpkg'), (21, 'chunk0patch10.rpkg')]:
+            mappings = self.query(route, snapshot=snap)['mappings']
+            demo = [m['archive'] for m in mappings if m['image'] == 'images/demo.jpg']
+            self.assertEqual(demo, [expected])
+            extra = {m['archive'] for m in mappings if m['image'] == 'images/extra.jpg'}
+            self.assertEqual(extra, {'first.rpkg' if snap < 20 else 'chunk0patch10.rpkg'})
+        for snap, count in [(11, 0), (12, 0), (14, 1)]:
+            args = dict(snapshot=snap, field='gfxi', q=A)
+            self.assertEqual(self.query('repository/entries', **args)['total'], count)
+            self.assertEqual(len(self.query('repository/export', format='json', **args)), count)
+
     def test_mapping_priority(self):
         route = 'repository/entries/' + GUID
         pair = self.query(route + '/compare', before=0, after=2)
         for side, snapshot, key, archive in [('before', 0, C, 'chunk0.rpkg'),
-                                              ('after', 2, A, 'patch.rpkg')]:
+                                              ('after', 2, A, 'chunk0patch5.rpkg')]:
             maps = self.query(route, snapshot=snapshot)['mappings']
             self.assertEqual(pair[side]['mappings'], maps)
             self.assertEqual([(m['image'], m['hash'], m['archive']) for m in maps], [
                 ('images/demo.jpg', key, archive),
                 ('images/extra.jpg', B, 'first.rpkg'),
-                ('images/extra.jpg', C, 'second.rpkg'),
+                ('images/extra.jpg', C, 'first.rpkg'),
             ])
         for snap, key, total in [(0, A, 0), (2, A, 1), (0, B, 1)]:
             args = dict(snapshot=snap, field='gfxi', q=key)

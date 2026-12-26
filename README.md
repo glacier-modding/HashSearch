@@ -157,11 +157,12 @@ Entry lists accept repeated `category`, `q` (literal text, up to 512 bytes) and
 `field=name|json|gfxi|all`. Name search covers GUIDs, labels and categories.
 The default searches these and JSON, plus exact 16-digit GFXI hashes. JSON
 search scans the selected content. Debounce queries in the client.
-For each image path, entry details, comparisons and GFXI searches prefer ORES
-mappings from the snapshot's own archive. If that archive has no mapping for
-the path, HashSearch uses other archives from the same build. Identical GFXI
-hash and path pairs appear once per image. When several fallback archives
-provide the same pair, `archive` names the first one in lexical order.
+For each image path, HashSearch checks the selected archive, earlier patches
+of the same archive in descending numeric order, then the base RPKG. It skips
+newer patches of that archive. If none match, it checks other archive families
+in the same build in filename order. The first matching archive supplies all
+distinct mappings for that path. The `archive` field identifies the ORES source.
+Entry details, comparisons, GFXI searches and filtered exports use this order.
 
 Category priority follows [GlacierKit](https://github.com/atampy25/glacierkit/blob/main/src-tauri/src/event_handling/repository_patch.rs)
 with additional rules for earlier builds and thumbnails.

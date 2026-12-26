@@ -91,11 +91,52 @@ json entry(Statement &row, const media::Snapshot &images) {
     return item;
 }
 
-// Select the archive per image, before filtering by hash. A different hash in
-// the selected archive also suppresses fallback matches for that image.
+struct ArchiveVersion {
+    string_view family;
+    int patch = -1;
+};
+
+ArchiveVersion archive_version(string_view name) {
+    if (name.size() < 6 || name.substr(name.size() - 5) != ".rpkg") return {name};
+    name.remove_suffix(5);
+    const auto pos = name.rfind("patch");
+    if (pos == string_view::npos || pos == 0) return {name};
+    const auto digits = name.substr(pos + 5);
+    int patch = 0;
+    const auto end = digits.data() + digits.size();
+    const auto parsed = from_chars(digits.data(), end, patch);
+    if (parsed.ec != errc{} || parsed.ptr != end || patch < 0) return {name};
+    return {name.substr(0, pos), patch};
+}
+
+// A NULL rank excludes newer patches, including when the base is selected.
+void mapping_rank(sqlite3_context *ctx, int, sqlite3_value **args) {
+    const auto name = reinterpret_cast<const char *>(sqlite3_value_text(args[0]));
+    const auto selected = reinterpret_cast<const char *>(sqlite3_value_text(args[1]));
+    if (!name || !selected) return;
+    const auto candidate = archive_version(name);
+    const auto current = archive_version(selected);
+    if (string_view(name) == selected) {
+        sqlite3_result_int64(ctx, 1LL << 32);
+    } else if (candidate.family != current.family) {
+        sqlite3_result_int(ctx, 0);
+    } else if (candidate.patch < current.patch) {
+        sqlite3_result_int64(ctx, 2LL + candidate.patch);
+    }
+}
+
+void register_mapping_rank(Database &db) {
+    if (sqlite3_create_function(db.handle.get(), "mapping_rank", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
+                                nullptr, mapping_rank, nullptr, nullptr) != SQLITE_OK) {
+        throw runtime_error(sqlite3_errmsg(db.handle.get()));
+    }
+}
+
+// Select one source for each path before filtering by GFXI hash.
 const string preferred_mapping =
-    " AND (g.archive=? OR NOT EXISTS (SELECT 1 FROM mappings local "
-    "WHERE local.build=g.build AND local.path=g.path AND local.archive=?))";
+    " AND g.archive=(SELECT m.archive FROM mappings m WHERE m.build=g.build AND m.path=g.path "
+    "AND mapping_rank(m.archive,?) IS NOT NULL "
+    "ORDER BY mapping_rank(m.archive,?) DESC,m.archive LIMIT 1)";
 
 unique_ptr<Statement> entry_rows(Database &db, const Request &request, Snapshot snap,
                                  const string &image, bool full = false) {
@@ -171,6 +212,7 @@ json entries(Database &db, const Request &request, Snapshot snap,
 void export_entries(const string &file, const Request &request, Response &response,
                     shared_ptr<const media::Snapshot> images) {
     auto db = make_shared<Database>(file);
+    register_mapping_rank(*db);
     const auto snap = snapshot(*db, request, "snapshot");
     const auto image = image_filter(request);
     const bool full = choice(request, "view", {"summary", "full"}) == "full";
@@ -203,9 +245,9 @@ json detail(Database &db, Snapshot snap, const string &guid, const media::Snapsh
     result["entry"] = json::parse(row.text(4));
     result["images"] = images.resolve(row.text(5));
     result["mappings"] = json::array();
-    const string sql = "SELECT g.hash,g.gfxi,min(g.archive) FROM mappings g "
+    const string sql = "SELECT g.hash,g.gfxi,g.archive FROM mappings g "
                        "WHERE g.build=? AND g.path=?" + preferred_mapping +
-                       " GROUP BY g.hash,g.gfxi ORDER BY g.hash,g.gfxi";
+                       " ORDER BY g.hash,g.gfxi";
     Statement maps(db, sql.c_str());
     maps.bind(1, snap.build);
     maps.bind(3, snap.archive);
@@ -288,6 +330,7 @@ void handle(const string &file, const Request &request, Response &response,
         throw BadRequest("Too many filters");
     }
     Database db(file);
+    register_mapping_rank(db);
     sqlite3_progress_handler(db.handle.get(), 50000, [](void *p) -> int {
         return static_cast<const Request *>(p)->is_connection_closed() ? 1 : 0;
     }, const_cast<Request *>(&request));
