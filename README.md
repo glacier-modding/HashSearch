@@ -163,7 +163,8 @@ newer patches of that archive. If none match, it checks other archive families
 in the same build in filename order. The first matching archive supplies all
 distinct mappings for that path. The `archive` field identifies the ORES source.
 The optional `oresHash` identifies the exact ORES resource in that archive.
-If absent, use the archive and build to browse ORES resources.
+If absent, use the archive and build to browse ORES resources. When the source
+resource has a known path, the mapping also includes `oresPath`.
 Entry details, comparisons, GFXI searches and filtered exports use this order.
 
 Category priority follows [GlacierKit](https://github.com/atampy25/glacierkit/blob/main/src-tauri/src/event_handling/repository_patch.rs)
